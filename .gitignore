@@ -1,0 +1,8 @@
+*.db
+*.sqlite
+*.log
+.env
+bin/
+dist/
+coverage.out
+/marketing-email-service

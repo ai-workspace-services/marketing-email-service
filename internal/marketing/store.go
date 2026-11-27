@@ -1,0 +1,965 @@
+package marketing
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/mail"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const EmailConsentPolicyVersion = "email-preferences-v1"
+
+var (
+	ErrStoreNotInitialized         = errors.New("marketing email database is not initialized")
+	ErrEmailQueueConflict          = errors.New("email campaign or delivery changed; reload before continuing")
+	ErrNoEmailDelivery             = errors.New("no due email delivery")
+	ErrOnboardingStopped           = errors.New("previous onboarding step was stopped")
+	ErrEmailPreferenceConflict     = errors.New("email preferences changed; reload and try again")
+	ErrInvalidEmailPreferenceToken = errors.New("invalid or expired email preference link")
+	ErrNotFound                    = gorm.ErrRecordNotFound
+)
+
+// Store encapsulates all durable persistence for marketing campaigns, onboarding,
+// deliveries, leases, suppressions, management settings, and user preferences.
+type Store struct {
+	db *gorm.DB
+}
+
+// NewStore creates a marketing Store backed by the given GORM handle.
+func NewStore(db *gorm.DB) *Store {
+	return &Store{db: db}
+}
+
+// DB returns the underlying GORM handle.
+func (s *Store) DB() *gorm.DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
+// Ping verifies database connectivity.
+func (s *Store) Ping(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	sqlDB, err := s.db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.PingContext(ctx)
+}
+
+// AutoMigrate initializes or migrates the marketing email tables.
+func (s *Store) AutoMigrate() error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.AutoMigrate(
+		&EmailManagementSetting{},
+		&EmailPreference{},
+		&EmailPreferenceToken{},
+		&EmailPreferenceEvent{},
+		&EmailCampaign{},
+		&EmailOnboardingStep{},
+		&EmailDelivery{},
+		&EmailRecipientLease{},
+		&EmailSuppression{},
+	)
+}
+
+func ValidateEmailContent(subject, body, label, link string) error {
+	if strings.TrimSpace(subject) == "" || len(subject) > 200 || strings.ContainsAny(subject, "\r\n") || strings.TrimSpace(body) == "" || len(body) > 12000 {
+		return errors.New("subject (1–200 characters) and plain-text content (up to 12000 bytes) are required")
+	}
+	if len(label) > 120 || (label == "") != (link == "") {
+		return errors.New("action label and URL must be supplied together")
+	}
+	if link != "" {
+		u, err := url.Parse(link)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(link, "\r\n") {
+			return errors.New("action URL must be HTTPS")
+		}
+	}
+	return nil
+}
+
+func ValidateEmailCampaign(c EmailCampaign) error {
+	if c.Kind != "feature" && c.Kind != "app_release" && c.Kind != "announcement" {
+		return errors.New("invalid announcement kind")
+	}
+	if c.Audience != "all" && c.Audience != "free" && c.Audience != "subscriber" && c.Audience != "team" {
+		return errors.New("invalid audience")
+	}
+	if c.DeliveryMode != "important" && c.DeliveryMode != "monthly" {
+		return errors.New("invalid delivery mode")
+	}
+	return ValidateEmailContent(c.Subject, c.Body, c.ActionLabel, c.ActionURL)
+}
+
+func ValidateEmailManagementSettings(settings EmailManagementSettings) (EmailManagementSettings, error) {
+	settings.CompanyName = strings.TrimSpace(settings.CompanyName)
+	settings.PostalAddress = strings.TrimSpace(settings.PostalAddress)
+	settings.ContactEmail = strings.TrimSpace(settings.ContactEmail)
+	settings.ConsoleURL = strings.TrimRight(strings.TrimSpace(settings.ConsoleURL), "/")
+	if settings.CompanyName == "" || len(settings.CompanyName) > 200 || settings.PostalAddress == "" || len(settings.PostalAddress) > 1000 {
+		return settings, errors.New("company name and postal address are required")
+	}
+	address, err := mail.ParseAddress(settings.ContactEmail)
+	if err != nil || address.Address != settings.ContactEmail || strings.ContainsAny(settings.ContactEmail, "\r\n") {
+		return settings, errors.New("valid contact email is required")
+	}
+	u, err := url.Parse(settings.ConsoleURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return settings, errors.New("console URL must be an HTTPS origin")
+	}
+	return settings, nil
+}
+
+func (s *Store) ListEmailCampaigns(ctx context.Context) ([]EmailCampaign, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrStoreNotInitialized
+	}
+	rows := []EmailCampaign{}
+	if err := s.db.WithContext(ctx).Order("created_at DESC, id DESC").Limit(100).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if rows[i].Status != "queued" {
+			continue
+		}
+		var pending int64
+		if err := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+			Where("campaign_id = ? AND status IN ?", rows[i].ID, []string{"queued", "retry", "processing", "sending"}).
+			Count(&pending).Error; err != nil {
+			return nil, err
+		}
+		if pending == 0 {
+			rows[i].Status = "completed"
+		}
+	}
+	return rows, nil
+}
+
+func (s *Store) GetEmailCampaign(ctx context.Context, id string) (EmailCampaign, error) {
+	var c EmailCampaign
+	if s == nil || s.db == nil {
+		return c, ErrStoreNotInitialized
+	}
+	err := s.db.WithContext(ctx).First(&c, "id = ?", id).Error
+	return c, err
+}
+
+func (s *Store) CreateEmailCampaign(ctx context.Context, c EmailCampaign, actor string) (EmailCampaign, error) {
+	if err := ValidateEmailCampaign(c); err != nil {
+		return c, err
+	}
+	if s == nil || s.db == nil {
+		return c, ErrStoreNotInitialized
+	}
+	now := time.Now().UTC()
+	c.ID = uuid.NewString()
+	c.Version = 1
+	c.Status = "draft"
+	c.CreatedBy = actor
+	c.CreatedAt = now
+	c.UpdatedAt = now
+	return c, s.db.WithContext(ctx).Create(&c).Error
+}
+
+func (s *Store) SaveEmailCampaign(ctx context.Context, c EmailCampaign) error {
+	if err := ValidateEmailCampaign(c); err != nil {
+		return err
+	}
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	result := s.db.WithContext(ctx).Model(&EmailCampaign{}).
+		Where("id = ? AND version = ? AND status = ?", c.ID, c.Version, "draft").
+		Updates(map[string]any{
+			"kind":          c.Kind,
+			"subject":       c.Subject,
+			"body":          c.Body,
+			"action_label":  c.ActionLabel,
+			"action_url":    c.ActionURL,
+			"audience":      c.Audience,
+			"delivery_mode": c.DeliveryMode,
+			"version":       c.Version + 1,
+			"updated_at":    time.Now().UTC(),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrEmailQueueConflict
+	}
+	return nil
+}
+
+func (s *Store) QueueEmailCampaign(ctx context.Context, c EmailCampaign, deliveries []EmailDelivery) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&EmailCampaign{}).
+			Where("id = ? AND version = ? AND status = ?", c.ID, c.Version, "draft").
+			Updates(map[string]any{
+				"status":     "queued",
+				"version":    c.Version + 1,
+				"updated_at": time.Now().UTC(),
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailQueueConflict
+		}
+		if len(deliveries) > 0 {
+			return tx.CreateInBatches(&deliveries, 100).Error
+		}
+		return nil
+	})
+}
+
+func (s *Store) CancelEmailCampaign(ctx context.Context, id string) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&EmailCampaign{}).
+			Where("id = ? AND status IN ?", id, []string{"draft", "queued"}).
+			Updates(map[string]any{
+				"status":     "cancelled",
+				"version":    gorm.Expr("version + 1"),
+				"updated_at": time.Now().UTC(),
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailQueueConflict
+		}
+		return tx.Model(&EmailDelivery{}).
+			Where("campaign_id = ? AND status IN ?", id, []string{"queued", "retry", "processing"}).
+			Updates(map[string]any{"status": "cancelled", "updated_at": time.Now().UTC()}).Error
+	})
+}
+
+func (s *Store) EmailDeliveryStats(ctx context.Context, campaignID string) (map[string]int64, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrStoreNotInitialized
+	}
+	type countRow struct {
+		Status string
+		Count  int64
+	}
+	rows := []countRow{}
+	q := s.db.WithContext(ctx).Model(&EmailDelivery{})
+	if campaignID != "" {
+		q = q.Where("campaign_id = ?", campaignID)
+	}
+	err := q.Select("status, count(*) AS count").Group("status").Scan(&rows).Error
+	result := map[string]int64{}
+	for _, r := range rows {
+		result[r.Status] = r.Count
+	}
+	return result, err
+}
+
+func (s *Store) ListEmailDeliveries(ctx context.Context, campaignID string) ([]EmailDelivery, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrStoreNotInitialized
+	}
+	rows := []EmailDelivery{}
+	q := s.db.WithContext(ctx)
+	if campaignID != "" {
+		q = q.Where("campaign_id = ?", campaignID)
+	}
+	err := q.Order("created_at DESC, id DESC").Limit(100).Find(&rows).Error
+	return rows, err
+}
+
+// ListOnboardingSteps queries existing onboarding steps first and inserts only missing defaults.
+// When all default steps already exist, it performs zero write statements.
+func (s *Store) ListOnboardingSteps(ctx context.Context) ([]EmailOnboardingStep, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrStoreNotInitialized
+	}
+	rows := []EmailOnboardingStep{}
+	if err := s.db.WithContext(ctx).Order("delay_hours ASC, id ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	existing := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		existing[r.ID] = struct{}{}
+	}
+	now := time.Now().UTC()
+	defaults := []EmailOnboardingStep{
+		{ID: "hello", Version: 1, Enabled: true, Subject: "Hello, welcome to XWorkmate", Body: "Your account is ready. Review account settings, security options and your current plan to get started.", DelayHours: 0, ActivatedAt: now, UpdatedAt: now},
+		{ID: "first_steps", Version: 1, Enabled: true, Subject: "Your first steps", Body: "Open the regional entry pool, choose an entry available to your account, and connect in the app.", DelayHours: 24, ActivatedAt: now, UpdatedAt: now},
+		{ID: "discover_more", Version: 1, Enabled: true, Subject: "Discover more", Body: "After basic setup, visit integrations to connect the services you use.", DelayHours: 72, ActivatedAt: now, UpdatedAt: now},
+	}
+	inserted := false
+	for i := range defaults {
+		if _, ok := existing[defaults[i].ID]; ok {
+			continue
+		}
+		if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&defaults[i]).Error; err == nil {
+			inserted = true
+		}
+	}
+	if !inserted {
+		return rows, nil
+	}
+	rows = []EmailOnboardingStep{}
+	err := s.db.WithContext(ctx).Order("delay_hours ASC, id ASC").Find(&rows).Error
+	return rows, err
+}
+
+func (s *Store) SaveOnboardingStep(ctx context.Context, step EmailOnboardingStep, actor string) error {
+	if step.ID != "hello" && step.ID != "first_steps" && step.ID != "discover_more" {
+		return errors.New("invalid onboarding step")
+	}
+	if step.DelayHours < 0 || step.DelayHours > 720 || (step.ID == "hello" && step.DelayHours != 0) || (step.ID != "hello" && step.DelayHours < 24) {
+		return errors.New("Hello is immediate; tutorial delay must be 24–720 hours")
+	}
+	if err := ValidateEmailContent(step.Subject, step.Body, step.ActionLabel, step.ActionURL); err != nil {
+		return err
+	}
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var old EmailOnboardingStep
+		err := tx.First(&old, "id = ?", step.ID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil && old.Version != step.Version {
+			return ErrEmailQueueConflict
+		}
+		now := time.Now().UTC()
+		step.UpdatedAt = now
+		step.UpdatedBy = actor
+		step.ActivatedAt = old.ActivatedAt
+		if step.Enabled && (!old.Enabled || step.ActivatedAt.IsZero()) {
+			step.ActivatedAt = now
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if step.Version != 0 {
+				return ErrEmailQueueConflict
+			}
+			step.Version = 1
+			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&step)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return ErrEmailQueueConflict
+			}
+			return nil
+		}
+		result := tx.Model(&EmailOnboardingStep{}).
+			Where("id = ? AND version = ?", step.ID, step.Version).
+			Updates(map[string]any{
+				"version":      step.Version + 1,
+				"enabled":      step.Enabled,
+				"subject":      step.Subject,
+				"body":         step.Body,
+				"action_label": step.ActionLabel,
+				"action_url":   step.ActionURL,
+				"delay_hours":  step.DelayHours,
+				"activated_at": step.ActivatedAt,
+				"updated_by":   actor,
+				"updated_at":   now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailQueueConflict
+		}
+		return nil
+	})
+}
+
+func (s *Store) InsertEmailDeliveries(ctx context.Context, rows []EmailDelivery) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 100).Error
+}
+
+func (s *Store) EmailSuppressed(ctx context.Context, email string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, ErrStoreNotInitialized
+	}
+	var n int64
+	err := s.db.WithContext(ctx).Model(&EmailSuppression{}).
+		Where("email = ?", strings.ToLower(strings.TrimSpace(email))).
+		Count(&n).Error
+	return n > 0, err
+}
+
+func (s *Store) PutEmailSuppression(ctx context.Context, email, reason, actor string) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	row := EmailSuppression{
+		Email:     strings.ToLower(strings.TrimSpace(email)),
+		Reason:    reason,
+		UpdatedBy: actor,
+		CreatedAt: time.Now().UTC(),
+	}
+	return s.db.WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
+}
+
+func (s *Store) ListEmailSuppressions(ctx context.Context) ([]EmailSuppression, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrStoreNotInitialized
+	}
+	rows := []EmailSuppression{}
+	err := s.db.WithContext(ctx).Order("created_at DESC").Limit(100).Find(&rows).Error
+	return rows, err
+}
+
+func (s *Store) EmailFrequencyAvailable(ctx context.Context, userID, frequency string, now time.Time) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, ErrStoreNotInitialized
+	}
+	var week, month, uncertain int64
+	query := func() *gorm.DB {
+		return s.db.WithContext(ctx).Model(&EmailDelivery{}).Where("user_id = ? AND category <> ''", userID)
+	}
+	if err := query().Where("status = ?", "uncertain").Count(&uncertain).Error; err != nil {
+		return false, err
+	}
+	if uncertain > 0 {
+		return false, nil
+	}
+	if err := query().Where("status = ? AND sent_at >= ?", "sent", now.Add(-7*24*time.Hour)).Count(&week).Error; err != nil {
+		return false, err
+	}
+	if err := query().Where("status = ? AND sent_at >= ?", "sent", now.Add(-30*24*time.Hour)).Count(&month).Error; err != nil {
+		return false, err
+	}
+	if week >= 1 || month >= 3 {
+		return false, nil
+	}
+	if frequency == "monthly" {
+		var calendarMonth int64
+		start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		if err := query().Where("status = ? AND sent_at >= ?", "sent", start).Count(&calendarMonth).Error; err != nil {
+			return false, err
+		}
+		if calendarMonth > 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// ClaimEmailDelivery acquires a durable per-recipient lease for one due queued/retry delivery.
+func (s *Store) ClaimEmailDelivery(ctx context.Context, now time.Time) (EmailDelivery, error) {
+	var result EmailDelivery
+	if s == nil || s.db == nil {
+		return result, ErrStoreNotInitialized
+	}
+	if err := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+		Where("status = ? AND lease_until < ?", "sending", now).
+		Updates(map[string]any{
+			"status":     "uncertain",
+			"last_error": "delivery outcome unknown; verify before retry",
+			"updated_at": now,
+		}).Error; err != nil {
+		return result, err
+	}
+	if err := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+		Where("status = ? AND lease_until < ?", "processing", now).
+		Updates(map[string]any{
+			"status":     "retry",
+			"due_at":     now,
+			"updated_at": now,
+		}).Error; err != nil {
+		return result, err
+	}
+	var candidates []EmailDelivery
+	if err := s.db.WithContext(ctx).
+		Where("status IN ? AND due_at <= ?", []string{"queued", "retry"}, now).
+		Order("due_at ASC, id ASC").
+		Limit(30).
+		Find(&candidates).Error; err != nil {
+		return result, err
+	}
+	for _, candidate := range candidates {
+		token := uuid.NewString()
+		until := now.Add(2 * time.Minute)
+		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			lease := EmailRecipientLease{UserID: candidate.UserID, Token: token, ExpiresAt: until}
+			acquired := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "user_id"}},
+				DoUpdates: clause.Assignments(map[string]any{"token": token, "expires_at": until}),
+				Where:     clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "email_recipient_leases.expires_at < ?", Vars: []any{now}}}},
+			}).Create(&lease)
+			if acquired.Error != nil {
+				return acquired.Error
+			}
+			if acquired.RowsAffected != 1 {
+				return ErrEmailQueueConflict
+			}
+			claimed := tx.Model(&EmailDelivery{}).
+				Where("id = ? AND status IN ? AND due_at <= ?", candidate.ID, []string{"queued", "retry"}, now).
+				Updates(map[string]any{
+					"status":      "processing",
+					"lease_token": token,
+					"lease_until": until,
+					"attempts":    gorm.Expr("attempts + 1"),
+					"updated_at":  now,
+				})
+			if claimed.Error != nil {
+				return claimed.Error
+			}
+			if claimed.RowsAffected != 1 {
+				return ErrEmailQueueConflict
+			}
+			candidate.LeaseToken = token
+			candidate.LeaseUntil = &until
+			candidate.Attempts++
+			candidate.Status = "processing"
+			result = candidate
+			return nil
+		})
+		if err == nil {
+			return result, nil
+		}
+		if !errors.Is(err, ErrEmailQueueConflict) {
+			return result, err
+		}
+	}
+	return result, ErrNoEmailDelivery
+}
+
+func (s *Store) MarkEmailSending(ctx context.Context, row EmailDelivery, consentVersion ...uint64) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	query := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+		Where("id = ? AND status = ? AND lease_token = ? AND lease_until > ?", row.ID, "processing", row.LeaseToken, time.Now().UTC()).
+		Where("NOT EXISTS (SELECT 1 FROM email_suppressions WHERE email = ?)", row.Email)
+	if row.StepID != "" {
+		query = query.Where("EXISTS (SELECT 1 FROM email_onboarding_steps WHERE id = ? AND enabled = ? AND activated_at <= ?)", row.StepID, true, row.CreatedAt)
+	}
+	if row.Category != "" && len(consentVersion) > 0 {
+		column := map[string]string{
+			"productUpdates": "product_updates",
+			"tutorials":      "tutorials",
+			"offers":         "offers",
+		}[row.Category]
+		if column == "" {
+			return ErrEmailQueueConflict
+		}
+		query = query.Where("EXISTS (SELECT 1 FROM email_preferences WHERE user_id = ? AND version = ? AND "+column+" = ?)", row.UserID, consentVersion[0], true)
+	}
+	result := query.Updates(map[string]any{"status": "sending", "updated_at": time.Now().UTC()})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrEmailQueueConflict
+	}
+	return nil
+}
+
+func (s *Store) FinishEmailDelivery(ctx context.Context, row EmailDelivery, status, reason string, due time.Time) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	now := time.Now().UTC()
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updates := map[string]any{
+			"status":      status,
+			"last_error":  reason,
+			"lease_token": "",
+			"lease_until": nil,
+			"updated_at":  now,
+		}
+		if status == "sent" {
+			updates["sent_at"] = now
+		}
+		if status == "retry" {
+			updates["due_at"] = due
+		}
+		result := tx.Model(&EmailDelivery{}).
+			Where("id = ? AND lease_token = ? AND status IN ?", row.ID, row.LeaseToken, []string{"processing", "sending"}).
+			Updates(updates)
+		if result.Error != nil {
+			return result.Error
+		}
+		if err := tx.Where("user_id = ? AND token = ?", row.UserID, row.LeaseToken).Delete(&EmailRecipientLease{}).Error; err != nil {
+			return err
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailQueueConflict
+		}
+		return nil
+	})
+}
+
+func (s *Store) RetryEmailDelivery(ctx context.Context, id string, ackUnknown bool) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	var delivery EmailDelivery
+	if err := s.db.WithContext(ctx).First(&delivery, "id = ?", id).Error; err != nil {
+		return err
+	}
+	if delivery.CampaignID != "" {
+		var campaign EmailCampaign
+		if err := s.db.WithContext(ctx).First(&campaign, "id = ?", delivery.CampaignID).Error; err != nil {
+			return err
+		}
+		if campaign.Status == "cancelled" {
+			return ErrEmailQueueConflict
+		}
+	}
+	statuses := []string{"failed"}
+	if ackUnknown {
+		statuses = append(statuses, "uncertain")
+	}
+	now := time.Now().UTC()
+	result := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+		Where("id = ? AND status IN ?", id, statuses).
+		Updates(map[string]any{
+			"status":     "retry",
+			"due_at":     now,
+			"attempts":   0,
+			"last_error": "",
+			"updated_at": now,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrEmailQueueConflict
+	}
+	return nil
+}
+
+func (s *Store) DeferEmailDelivery(ctx context.Context, row EmailDelivery, due time.Time, reason string) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&EmailDelivery{}).
+			Where("id = ? AND status = ? AND lease_token = ?", row.ID, "processing", row.LeaseToken).
+			Updates(map[string]any{
+				"status":      "retry",
+				"due_at":      due,
+				"attempts":    gorm.Expr("attempts - 1"),
+				"last_error":  reason,
+				"lease_token": "",
+				"lease_until": nil,
+				"updated_at":  time.Now().UTC(),
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailQueueConflict
+		}
+		return tx.Where("user_id = ? AND token = ?", row.UserID, row.LeaseToken).Delete(&EmailRecipientLease{}).Error
+	})
+}
+
+func (s *Store) OnboardingPredecessorSent(ctx context.Context, row EmailDelivery) (bool, error) {
+	previous := ""
+	switch row.StepID {
+	case "first_steps":
+		previous = "hello"
+	case "discover_more":
+		previous = "first_steps"
+	}
+	if previous == "" {
+		return true, nil
+	}
+	if s == nil || s.db == nil {
+		return false, ErrStoreNotInitialized
+	}
+	var prior EmailDelivery
+	err := s.db.WithContext(ctx).First(&prior, "user_id = ? AND step_id = ? AND campaign_id = ?", row.UserID, previous, "").Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return true, nil
+	}
+	if err == nil && (prior.Status == "suppressed" || prior.Status == "cancelled") {
+		return false, ErrOnboardingStopped
+	}
+	return prior.Status == "sent", err
+}
+
+func (s *Store) ConfirmEmailAcceptance(ctx context.Context, id string) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	now := time.Now().UTC()
+	result := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+		Where("id = ? AND status = ?", id, "uncertain").
+		Updates(map[string]any{
+			"status":      "sent",
+			"sent_at":     now,
+			"last_error":  "smtp_acceptance_confirmed_by_root",
+			"lease_token": "",
+			"lease_until": nil,
+			"updated_at":  now,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrEmailQueueConflict
+	}
+	return nil
+}
+
+func (s *Store) GetEmailManagementSettings(ctx context.Context) (EmailManagementSettings, error) {
+	if s == nil || s.db == nil {
+		return EmailManagementSettings{}, ErrStoreNotInitialized
+	}
+	var row EmailManagementSetting
+	err := s.db.WithContext(ctx).First(&row, "id = ?", "default").Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return EmailManagementSettings{}, nil
+	}
+	return EmailManagementSettings{
+		Version:       row.Version,
+		CompanyName:   row.CompanyName,
+		PostalAddress: row.PostalAddress,
+		ContactEmail:  row.ContactEmail,
+		ConsoleURL:    row.ConsoleURL,
+	}, err
+}
+
+func (s *Store) SaveEmailManagementSettings(ctx context.Context, settings EmailManagementSettings, actor string) (EmailManagementSettings, error) {
+	settings, err := ValidateEmailManagementSettings(settings)
+	if err != nil {
+		return settings, err
+	}
+	if s == nil || s.db == nil {
+		return settings, ErrStoreNotInitialized
+	}
+	row := EmailManagementSetting{
+		ID:            "default",
+		Version:       settings.Version + 1,
+		CompanyName:   settings.CompanyName,
+		PostalAddress: settings.PostalAddress,
+		ContactEmail:  settings.ContactEmail,
+		ConsoleURL:    settings.ConsoleURL,
+		UpdatedBy:     actor,
+		UpdatedAt:     time.Now().UTC(),
+	}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if settings.Version == 0 {
+			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return ErrEmailPreferenceConflict
+			}
+			return nil
+		}
+		result := tx.Model(&EmailManagementSetting{}).
+			Where("id = ? AND version = ?", "default", settings.Version).
+			Updates(map[string]any{
+				"version":        row.Version,
+				"company_name":   row.CompanyName,
+				"postal_address": row.PostalAddress,
+				"contact_email":  row.ContactEmail,
+				"console_url":    row.ConsoleURL,
+				"updated_by":     actor,
+				"updated_at":     row.UpdatedAt,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailPreferenceConflict
+		}
+		return nil
+	})
+	if err == nil {
+		settings.Version = row.Version
+	}
+	return settings, err
+}
+
+func (s *Store) GetEmailPreferences(ctx context.Context, userID string) (EmailPreferences, error) {
+	if s == nil || s.db == nil {
+		return EmailPreferences{}, ErrStoreNotInitialized
+	}
+	var row EmailPreference
+	err := s.db.WithContext(ctx).First(&row, "user_id = ?", userID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return EmailPreferences{Frequency: "monthly"}, nil
+	}
+	return EmailPreferences{
+		ProductUpdates: row.ProductUpdates,
+		Tutorials:      row.Tutorials,
+		Offers:         row.Offers,
+		Frequency:      row.Frequency,
+		Version:        row.Version,
+	}, err
+}
+
+func (s *Store) SaveEmailPreferences(ctx context.Context, userID string, p EmailPreferences, source string) (EmailPreferences, error) {
+	if p.Frequency != "monthly" && p.Frequency != "important" {
+		return p, errors.New("invalid email frequency")
+	}
+	if s == nil || s.db == nil {
+		return p, ErrStoreNotInitialized
+	}
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		row := EmailPreference{
+			UserID:         userID,
+			ProductUpdates: p.ProductUpdates,
+			Tutorials:      p.Tutorials,
+			Offers:         p.Offers,
+			Frequency:      p.Frequency,
+			Version:        p.Version + 1,
+			UpdatedAt:      time.Now().UTC(),
+		}
+		var result *gorm.DB
+		if p.Version == 0 {
+			result = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+		} else {
+			result = tx.Model(&EmailPreference{}).
+				Where("user_id = ? AND version = ?", userID, p.Version).
+				Updates(map[string]any{
+					"product_updates": p.ProductUpdates,
+					"tutorials":       p.Tutorials,
+					"offers":          p.Offers,
+					"frequency":       p.Frequency,
+					"version":         row.Version,
+					"updated_at":      row.UpdatedAt,
+				})
+		}
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrEmailPreferenceConflict
+		}
+		p.Version = row.Version
+		raw, _ := json.Marshal(p)
+		return tx.Create(&EmailPreferenceEvent{
+			ID:            uuid.NewString(),
+			UserID:        userID,
+			Source:        source,
+			PolicyVersion: EmailConsentPolicyVersion,
+			Preferences:   string(raw),
+			CreatedAt:     row.UpdatedAt,
+		}).Error
+	})
+	return p, err
+}
+
+func (s *Store) UnsubscribeEmail(ctx context.Context, userID, source string) error {
+	if s == nil || s.db == nil {
+		return ErrStoreNotInitialized
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		row := EmailPreference{UserID: userID, Frequency: "monthly", Version: 1, UpdatedAt: now}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "user_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"product_updates": false,
+				"tutorials":       false,
+				"offers":          false,
+				"version":         gorm.Expr("email_preferences.version + 1"),
+				"updated_at":      now,
+			}),
+		}).Create(&row).Error; err != nil {
+			return err
+		}
+		return tx.Create(&EmailPreferenceEvent{
+			ID:            uuid.NewString(),
+			UserID:        userID,
+			Source:        source,
+			PolicyVersion: EmailConsentPolicyVersion,
+			Preferences:   `{"productUpdates":false,"tutorials":false,"offers":false}`,
+			CreatedAt:     now,
+		}).Error
+	})
+}
+
+func hashEmailToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) IssueEmailPreferenceToken(ctx context.Context, userID, email, purpose string) (string, error) {
+	if purpose != "preferences" && purpose != "unsubscribe" {
+		return "", ErrInvalidEmailPreferenceToken
+	}
+	if s == nil || s.db == nil {
+		return "", ErrStoreNotInitialized
+	}
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(b)
+	ttl := 30 * 24 * time.Hour
+	if purpose == "unsubscribe" {
+		ttl = 180 * 24 * time.Hour
+	}
+	row := EmailPreferenceToken{
+		Hash:      hashEmailToken(token),
+		UserID:    userID,
+		Email:     strings.ToLower(strings.TrimSpace(email)),
+		Purpose:   purpose,
+		ExpiresAt: time.Now().UTC().Add(ttl),
+	}
+	return token, s.db.WithContext(ctx).Create(&row).Error
+}
+
+func (s *Store) ResolveEmailPreferenceToken(ctx context.Context, token, purpose string) (EmailPreferenceToken, error) {
+	var row EmailPreferenceToken
+	if len(token) != 43 {
+		return row, ErrInvalidEmailPreferenceToken
+	}
+	if s == nil || s.db == nil {
+		return row, ErrStoreNotInitialized
+	}
+	err := s.db.WithContext(ctx).First(&row, "hash = ? AND purpose = ? AND expires_at > ?", hashEmailToken(token), purpose, time.Now().UTC()).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return row, ErrInvalidEmailPreferenceToken
+	}
+	return row, err
+}
+
+func EmailCategoryAllowed(p EmailPreferences, category string) bool {
+	switch category {
+	case "productUpdates":
+		return p.ProductUpdates
+	case "tutorials":
+		return p.Tutorials
+	case "offers":
+		return p.Offers
+	}
+	return false
+}
