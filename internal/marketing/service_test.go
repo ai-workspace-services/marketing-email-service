@@ -1129,7 +1129,7 @@ func TestOnboardingAndManagementValidationErrors(t *testing.T) {
 	for _, s := range steps {
 		byID[s.ID] = s
 	}
-	if !byID["discover_more"].SkipPaidSubscribers || byID["discover_more"].Enabled || byID["discover_more"].MaxAgeHours != 168 {
+	if !byID["discover_more"].SkipPaidSubscribers || !byID["discover_more"].Enabled || byID["discover_more"].MaxAgeHours != 168 {
 		t.Fatalf("unexpected discover_more defaults: %+v", byID["discover_more"])
 	}
 

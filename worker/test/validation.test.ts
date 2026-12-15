@@ -76,7 +76,7 @@ test("validateOnboardingStep enforces window, skipPaidSubscribers, and bilingual
   assert.equal(byId.first_steps.maxAgeHours, 72);
   assert.equal(byId.discover_more.maxAgeHours, 168);
   assert.equal(byId.discover_more.skipPaidSubscribers, true);
-  assert.equal(byId.discover_more.enabled, false);
+  assert.equal(byId.discover_more.enabled, true);
 
   assert.equal(validateOnboardingStep({ ...byId.hello, delayHours: 24 }), "Hello is immediate; tutorial delay must be 24–720 hours");
   assert.equal(

@@ -312,7 +312,7 @@ func defaultOnboardingSteps(now time.Time) []EmailOnboardingStep {
 	return []EmailOnboardingStep{
 		{ID: "hello", Version: 1, Enabled: true, Subject: "Hello, welcome to XWorkmate", Body: "Your account is ready. Review account settings, security options and your current plan to get started.", DelayHours: 0, MaxAgeHours: 24, ActivatedAt: now, UpdatedAt: now},
 		{ID: "first_steps", Version: 1, Enabled: true, Subject: "Your first steps", Body: "Open the regional entry pool, choose an entry available to your account, and connect in the app.", DelayHours: 24, MaxAgeHours: 72, ActivatedAt: now, UpdatedAt: now},
-		{ID: "discover_more", Version: 1, Enabled: false, Subject: "Discover more", Body: "After basic setup, visit integrations to connect the services you use.", DelayHours: 72, MaxAgeHours: 168, SkipPaidSubscribers: true, ActivatedAt: now, UpdatedAt: now},
+		{ID: "discover_more", Version: 1, Enabled: true, Subject: "Discover more", Body: "After basic setup, visit integrations to connect the services you use.", DelayHours: 72, MaxAgeHours: 168, SkipPaidSubscribers: true, ActivatedAt: now, UpdatedAt: now},
 	}
 }
 

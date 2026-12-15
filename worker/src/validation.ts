@@ -386,7 +386,7 @@ export function defaultOnboardingSteps(nowIso: string): EmailOnboardingStep[] {
     {
       id: "discover_more",
       version: 1,
-      enabled: false,
+      enabled: true,
       subject: "Discover more",
       body: "After basic setup, visit integrations to connect the services you use.",
       actionLabel: "",
