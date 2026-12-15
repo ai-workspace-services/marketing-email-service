@@ -11,7 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const maxOnboardingBatchEligible = 10000
+const (
+	maxOnboardingBatchEligible          = 10000
+	maxOnboardingBatchPreviewRecipients = 100
+)
 
 type emailOnboardingBatchPreviewRequest struct {
 	StepIDs             []string `json:"stepIds"`
@@ -25,15 +28,31 @@ type emailOnboardingBatchSendRequest struct {
 	DispatchNow         *bool    `json:"dispatchNow"`
 }
 
+type onboardingBatchRecipient struct {
+	UserID    string    `json:"userId"`
+	Name      string    `json:"name"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type onboardingBatchRenderedPreview struct {
+	Subject     string `json:"subject"`
+	Body        string `json:"body"`
+	ActionLabel string `json:"actionLabel"`
+	ActionURL   string `json:"actionUrl"`
+}
+
 type emailOnboardingBatchStepStats struct {
-	StepID               string `json:"stepId"`
-	Enabled              bool   `json:"enabled"`
-	WindowConfigured     bool   `json:"windowConfigured"`
-	WindowMatched        int    `json:"windowMatched"`
-	SkippedPaid          int    `json:"skippedPaid"`
-	SkippedAlreadyQueued int    `json:"skippedAlreadyQueued"`
-	SkippedIneligible    int    `json:"skippedIneligible"`
-	Eligible             int    `json:"eligible"`
+	StepID               string                          `json:"stepId"`
+	Enabled              bool                            `json:"enabled"`
+	WindowConfigured     bool                            `json:"windowConfigured"`
+	WindowMatched        int                             `json:"windowMatched"`
+	SkippedPaid          int                             `json:"skippedPaid"`
+	SkippedAlreadyQueued int                             `json:"skippedAlreadyQueued"`
+	SkippedIneligible    int                             `json:"skippedIneligible"`
+	Eligible             int                             `json:"eligible"`
+	Recipients           []onboardingBatchRecipient      `json:"recipients,omitempty"`
+	RenderedPreview      *onboardingBatchRenderedPreview `json:"renderedPreview,omitempty"`
 }
 
 type emailOnboardingBatchSendStepStats struct {
@@ -232,6 +251,13 @@ func (s Server) evaluateOnboardingBatch(ctx context.Context, steps []EmailOnboar
 						u, "", step.ID, w.subject, w.body, w.label, step.ActionURL,
 						w.category, "important", audience, now,
 					))
+				} else if len(eval.stats[i].Recipients) < maxOnboardingBatchPreviewRecipients {
+					eval.stats[i].Recipients = append(eval.stats[i].Recipients, onboardingBatchRecipient{
+						UserID:    u.ID,
+						Name:      recipientDisplayName(&u),
+						Email:     u.Email,
+						CreatedAt: u.CreatedAt,
+					})
 				}
 			}
 		}
@@ -265,10 +291,31 @@ func (s Server) previewEmailOnboardingBatch(c *gin.Context) {
 		return
 	}
 	now := time.Now().UTC()
+	settings, err := s.Service.Store().GetEmailManagementSettings(c.Request.Context())
+	if err != nil {
+		emailCampaignError(c, err)
+		return
+	}
 	eval, err := s.evaluateOnboardingBatch(c.Request.Context(), steps, skipPaid, now, false)
 	if err != nil {
 		emailCampaignError(c, err)
 		return
+	}
+	for i, step := range steps {
+		if !step.Enabled {
+			continue
+		}
+		sampleName := "示例用户"
+		if len(eval.stats[i].Recipients) > 0 && strings.TrimSpace(eval.stats[i].Recipients[0].Name) != "" {
+			sampleName = eval.stats[i].Recipients[0].Name
+		}
+		subject, body, label := mergeBilingual(step)
+		eval.stats[i].RenderedPreview = &onboardingBatchRenderedPreview{
+			Subject:     applyEmailVariables(subject, sampleName, settings, now),
+			Body:        applyEmailVariables(body, sampleName, settings, now),
+			ActionLabel: applyEmailVariables(label, sampleName, settings, now),
+			ActionURL:   applyEmailVariables(step.ActionURL, sampleName, settings, now),
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"generatedAt":   now,
