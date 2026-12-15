@@ -120,12 +120,12 @@ func (r *GORMUserReader) LookupUserByID(ctx context.Context, userID string) (*Us
 	}
 
 	var (
-		rowID      string
-		email      string
-		role       string
-		active     bool
-		groupsRaw  sql.NullString
-		permsRaw   sql.NullString
+		rowID     string
+		email     string
+		role      string
+		active    bool
+		groupsRaw sql.NullString
+		permsRaw  sql.NullString
 	)
 	sqlDB, err := r.db.DB()
 	if err != nil {
@@ -159,9 +159,13 @@ func (r *GORMUserReader) LookupUserByID(ctx context.Context, userID string) (*Us
 
 	if r.db.Migrator().HasTable("account_quota_states") {
 		var suspendState sql.NullString
-		q := "SELECT suspend_state FROM account_quota_states WHERE user_id = ?"
+		keyCol := "user_id"
+		if r.db.Migrator().HasColumn("account_quota_states", "account_uuid") {
+			keyCol = "account_uuid"
+		}
+		q := "SELECT suspend_state FROM account_quota_states WHERE " + keyCol + " = ?"
 		if r.db.Dialector.Name() == "postgres" {
-			q = "SELECT suspend_state FROM account_quota_states WHERE user_id = $1"
+			q = "SELECT suspend_state FROM account_quota_states WHERE " + keyCol + "::text = $1"
 		}
 		if err := sqlDB.QueryRowContext(ctx, q, info.ID).Scan(&suspendState); err == nil {
 			info.Suspended = strings.EqualFold(strings.TrimSpace(suspendState.String), "suspended")

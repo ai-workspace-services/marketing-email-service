@@ -37,17 +37,22 @@ type EmailCampaign struct {
 
 // EmailOnboardingStep defines a step in the post-registration onboarding email sequence.
 type EmailOnboardingStep struct {
-	ID          string    `gorm:"primaryKey;type:text" json:"id"`
-	Version     uint64    `gorm:"not null" json:"version"`
-	Enabled     bool      `gorm:"not null" json:"enabled"`
-	Subject     string    `gorm:"not null;type:text" json:"subject"`
-	Body        string    `gorm:"not null;type:text" json:"body"`
-	ActionLabel string    `gorm:"not null;type:text" json:"actionLabel"`
-	ActionURL   string    `gorm:"not null;type:text" json:"actionUrl"`
-	DelayHours  int       `gorm:"not null" json:"delayHours"`
-	ActivatedAt time.Time `gorm:"not null" json:"activatedAt"`
-	UpdatedBy   string    `gorm:"not null;type:text" json:"updatedBy"`
-	UpdatedAt   time.Time `gorm:"not null" json:"updatedAt"`
+	ID                  string    `gorm:"primaryKey;type:text" json:"id"`
+	Version             uint64    `gorm:"not null" json:"version"`
+	Enabled             bool      `gorm:"not null" json:"enabled"`
+	Subject             string    `gorm:"not null;type:text" json:"subject"`
+	Body                string    `gorm:"not null;type:text" json:"body"`
+	ActionLabel         string    `gorm:"not null;type:text" json:"actionLabel"`
+	ActionURL           string    `gorm:"not null;type:text" json:"actionUrl"`
+	SubjectEn           string    `gorm:"not null;type:text;default:''" json:"subjectEn"`
+	BodyEn              string    `gorm:"not null;type:text;default:''" json:"bodyEn"`
+	ActionLabelEn       string    `gorm:"not null;type:text;default:''" json:"actionLabelEn"`
+	DelayHours          int       `gorm:"not null" json:"delayHours"`
+	MaxAgeHours         int       `gorm:"not null;default:0" json:"maxAgeHours"`
+	SkipPaidSubscribers bool      `gorm:"not null;default:false" json:"skipPaidSubscribers"`
+	ActivatedAt         time.Time `gorm:"not null" json:"activatedAt"`
+	UpdatedBy           string    `gorm:"not null;type:text" json:"updatedBy"`
+	UpdatedAt           time.Time `gorm:"not null" json:"updatedAt"`
 }
 
 // EmailDelivery represents a durable queued/dispatched email delivery record.
@@ -93,14 +98,16 @@ type EmailSuppression struct {
 
 // EmailManagementSetting stores sender identity and console URL for compliance footers.
 type EmailManagementSetting struct {
-	ID            string    `gorm:"primaryKey;type:text"`
-	Version       uint64    `gorm:"not null"`
-	CompanyName   string    `gorm:"not null;type:text"`
-	PostalAddress string    `gorm:"not null;type:text"`
-	ContactEmail  string    `gorm:"not null;type:text"`
-	ConsoleURL    string    `gorm:"not null;type:text"`
-	UpdatedBy     string    `gorm:"not null;type:text"`
-	UpdatedAt     time.Time `gorm:"not null"`
+	ID                   string `gorm:"primaryKey;type:text"`
+	Version              uint64 `gorm:"not null"`
+	CompanyName          string `gorm:"not null;type:text"`
+	PostalAddress        string `gorm:"not null;type:text"`
+	ContactEmail         string `gorm:"not null;type:text"`
+	ConsoleURL           string `gorm:"not null;type:text"`
+	SlackInviteURL       string `gorm:"not null;type:text;default:''"`
+	SlackInviteExpiresAt *time.Time
+	UpdatedBy            string    `gorm:"not null;type:text"`
+	UpdatedAt            time.Time `gorm:"not null"`
 }
 
 // EmailPreference stores a user's explicit marketing consent and cadence choice.
@@ -135,11 +142,13 @@ type EmailPreferenceEvent struct {
 
 // EmailManagementSettings is the JSON payload for sender identity configuration.
 type EmailManagementSettings struct {
-	Version       uint64 `json:"version"`
-	CompanyName   string `json:"companyName"`
-	PostalAddress string `json:"postalAddress"`
-	ContactEmail  string `json:"contactEmail"`
-	ConsoleURL    string `json:"consoleUrl"`
+	Version              uint64     `json:"version"`
+	CompanyName          string     `json:"companyName"`
+	PostalAddress        string     `json:"postalAddress"`
+	ContactEmail         string     `json:"contactEmail"`
+	ConsoleURL           string     `json:"consoleUrl"`
+	SlackInviteURL       string     `json:"slackInviteUrl"`
+	SlackInviteExpiresAt *time.Time `json:"slackInviteExpiresAt"`
 }
 
 // EmailPreferences is the JSON payload for user email preferences.

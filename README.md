@@ -1,27 +1,35 @@
 # marketing-email-service
 
-Standalone Go microservice for marketing campaigns, onboarding email sequences, sender management settings, suppression lists, and user email preference / one-click unsubscribe workflows, split from `ai-workspace-services/accounts`.
+Hybrid dual-form microservice for marketing campaigns, onboarding email sequences, sender management settings, suppression lists, and user email preference / one-click unsubscribe workflows, split from `ai-workspace-services/accounts`.
 
-## Architecture & Scope
+## Hybrid Dual-Form Architecture
 
-- **Go-only VPS / K3s standalone microservice (NO Cloudflare Worker)**:
-  Cloudflare Workers Free lacks native outbound TCP SMTP (`587`/`465`) and Cloudflare Queues, so `marketing-email-service` runs strictly as a standalone Go HTTP + bounded background worker binary in K3s / VPS deployments.
+- **Cloudflare Workers Primary HTTP Edge (`worker/`, `marketing-email-edge`)**:
+  Compatible with **Workers Free**, handling low-latency public self-service endpoints (`/api/auth/email-preferences`, `/api/auth/email-unsubscribe`), lightweight root-only admin CRUD (`/api/auth/admin/email-campaigns*`, `/email-onboarding*`, `/email-suppressions`, `/email-management*`), and single-user onboarding enrollment (`/api/internal/marketing-email/onboarding/enroll`) via Cloudflare Hyperdrive (`marketing_email_edge` least-privilege PostgreSQL role) and offline Ed25519 JWKS verification.
+  - The Worker path **never** holds SMTP credentials or external email API keys.
+  - Heavy batch scans (`/preview`, `/launch`, `/email-onboarding-batch/*`) and all dispatch routes return `503` with `X-Marketing-Fallback: origin-go` as defense-in-depth and are routed directly to the Go origin by Fluxgate.
+- **VPS / K3s Go Standalone Service (`cmd/marketing-email-service`, `internal/marketing/`)**:
+  Runs as a standalone Go HTTP + bounded background worker binary in K3s / VPS deployments and serves as both the heavy-path origin and full-surface fallback via Fluxgate `hybrid_proxy`:
+  - Owns outbound SMTP (`STARTTLS` / implicit TLS) and the decoupled `Sender` (`EmailSender`) interface for future VPS-side HTTP mail API proxy adapters (e.g., Resend or Gmail REST API).
+  - Executes full-table audience targeting (`CollectEmailRecipients`), onboarding batch backfill (`/api/auth/admin/email-onboarding-batch/{preview,send}`), and background reconciliation + lease-serialized dispatch (`EnrollEmailOnboarding` + `DispatchBatch`).
+  - Serves as deterministic fallback for all HTTP routes whenever the Cloudflare Worker returns `429`/`5xx`/`522`/`524`, `X-Marketing-Fallback: origin-go`, or hits its Fluxgate `daily_budget`.
 - **Transactional Auth Mail Stays in `accounts`**:
   Registration verification, password recovery, MFA recovery, and account reactivation emails remain permanently in `ai-workspace-services/accounts`.
-- **Owned Domains**:
-  - Marketing announcement campaigns (`/api/auth/admin/email-campaigns*`)
-  - Delivery tracking, retry, acceptance confirmation, and manual dispatch (`/api/auth/admin/email-deliveries*`, `/api/auth/admin/email-dispatch`)
-  - Post-registration onboarding sequences (`/api/auth/admin/email-onboarding*`)
-  - Bounce/complaint suppressions (`/api/auth/admin/email-suppressions`)
-  - Sender identity & footer preview (`/api/auth/admin/email-management*`)
-  - User self-service consent & RFC 8058 one-click unsubscribe (`/api/auth/email-preferences`, `/api/auth/email-unsubscribe`)
-- **Offline Auth & Shared PostgreSQL**:
-  - Verifies access tokens offline via `ACCOUNTS_JWKS_URL` (Ed25519 JWKS) with `JWT_ACCESS_SECRET` (HS256) transition fallback.
-  - Enforces root-only authorization on `/api/auth/admin/email-*` and constant-time `INTERNAL_SERVICE_TOKEN` auth on `/api/internal/marketing-email/*`.
-  - Reads `users`, `subscriptions`, `network_teams`, `network_team_members`, and `email_blacklist` from the shared PostgreSQL database.
-  - Background worker polls every `MARKETING_EMAIL_POLL_INTERVAL` (default `60s`), initializes onboarding step defaults only when missing (querying existing rows first — never blind repeated writes), and serializes per-recipient sends with durable leases.
 
-## Environment Contract
+## Owned Domains & Contract
+
+- **Marketing Announcement Campaigns**: `/api/auth/admin/email-campaigns*` (`preview` and `launch` locked to Go origin)
+- **Delivery Tracking & Dispatch**: `/api/auth/admin/email-deliveries*`, `/api/auth/admin/email-dispatch`
+- **Onboarding Sequences & Batch Backfill**:
+  - `/api/auth/admin/email-onboarding` and `/api/auth/admin/email-onboarding/:stepId`
+  - Supports bilingual templates (`subjectEn`, `bodyEn`, `actionLabelEn`), enrollment age windows (`maxAgeHours`), and paid/team subscriber skipping (`skipPaidSubscribers`)
+  - `/api/auth/admin/email-onboarding-batch/preview` and `/api/auth/admin/email-onboarding-batch/send` (Go origin)
+  - Send-time template variables: `{{name}}` (falls back to email local-part) and `{{slack_url}}` (sourced from `slackInviteUrl` when active and unexpired; lines containing `{{slack_url}}` are omitted when empty or expired)
+- **Bounce/Complaint Suppressions**: `/api/auth/admin/email-suppressions`
+- **Sender Identity, Footer Preview & Slack Invite Settings**: `/api/auth/admin/email-management*` (`slackInviteUrl`, `slackInviteExpiresAt`)
+- **User Self-Service Consent & RFC 8058 One-Click Unsubscribe**: `/api/auth/email-preferences`, `/api/auth/email-unsubscribe`
+
+## Environment Contract (Go Service)
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -44,39 +52,42 @@ Standalone Go microservice for marketing campaigns, onboarding email sequences, 
 | `MARKETING_EMAIL_WORKER_ENABLED` | No | `true` | Enable/disable background campaign & onboarding worker |
 | `MARKETING_EMAIL_POLL_INTERVAL` | No | `60s` | Worker poll interval |
 
-## HTTP & Cutover Contract (Traefik / Helm)
+## HTTP Endpoints & Routing
 
-`marketing-email-service` preserves the exact external URL paths previously served by `accounts`, allowing zero-downtime Traefik `IngressRoute` path-based cutover:
-
-- **Public / Self-Service**:
+- **Probes & Compatibility**:
+  - `GET /healthz` (liveness; Worker returns `executor: "cf-worker"`, Go returns `senderReady`/`workerEnabled`)
+  - `GET /readyz` (readiness, verifies DB/Hyperdrive connectivity; Worker returns `503` + `X-Marketing-Fallback: origin-go` on failure)
+  - `GET /api/health`
+  - `GET /api/ping`
+- **Public / Self-Service** (CF Worker primary, Go fallback):
   - `GET /api/auth/email-preferences`
   - `PUT /api/auth/email-preferences`
   - `POST /api/auth/email-unsubscribe`
 - **Root-Only Admin**:
-  - `/api/auth/admin/email-campaigns` and `/api/auth/admin/email-campaigns/*`
-  - `/api/auth/admin/email-deliveries/*`
-  - `/api/auth/admin/email-dispatch`
-  - `/api/auth/admin/email-onboarding` and `/api/auth/admin/email-onboarding/*`
-  - `/api/auth/admin/email-suppressions`
-  - `/api/auth/admin/email-management` and `/api/auth/admin/email-management/*`
-- **Probes & Compatibility**:
-  - `GET /healthz` (liveness)
-  - `GET /readyz` (readiness, verifies DB connectivity)
-  - `GET /api/health`
-  - `GET /api/ping`
+  - Lightweight CRUD (CF Worker primary, Go fallback): `/api/auth/admin/email-campaigns`, `PUT /api/auth/admin/email-campaigns/:campaignId`, `POST .../cancel`, `GET .../deliveries`, `POST /api/auth/admin/email-deliveries/:deliveryId/{retry,confirm-accepted}`, `/api/auth/admin/email-onboarding*`, `/api/auth/admin/email-suppressions`, `/api/auth/admin/email-management*`
+  - Heavy scans & dispatch (Go origin only): `POST /api/auth/admin/email-campaigns/:campaignId/{preview,launch}`, `POST /api/auth/admin/email-onboarding-batch/{preview,send}`, `POST /api/auth/admin/email-dispatch`
 - **Internal Service API** (`X-Internal-Service-Token`):
-  - `POST /api/internal/marketing-email/onboarding/enroll`
-  - `POST /api/internal/marketing-email/dispatch`
+  - `POST /api/internal/marketing-email/onboarding/enroll` (CF Worker primary, Go fallback)
+  - `POST /api/internal/marketing-email/dispatch` (Go origin only)
 
-### Cutover Sequence
-1. Deploy `marketing-email-service` Helm release in K3s with `MARKETING_EMAIL_WORKER_ENABLED=false` while `accounts` still runs its legacy worker, verify `/healthz` and `/readyz`.
-2. Route `/api/auth/email-preferences`, `/api/auth/email-unsubscribe`, and `/api/auth/admin/email-*` in Traefik to `marketing-email-service` (priority higher than the catch-all `/api/auth` route to `accounts`).
-3. Flip `MARKETING_EMAIL_WORKER_ENABLED=true` on `marketing-email-service` and disable the legacy routes/worker on `accounts` (`--disable-legacy-marketing-email-routes`).
+See [docs/fluxgate-hybrid-dispatch.md](docs/fluxgate-hybrid-dispatch.md) for the Fluxgate `hybrid_proxy` routing template, Hyperdrive least-privilege isolation, single-writer cutover from `accounts`, and rollback procedure.
 
 ## Development & Verification
 
+### Go Service
+
 ```bash
+gofmt -l cmd internal
+go build ./...
 go vet ./...
-go test -race ./...
-CGO_ENABLED=0 go build ./cmd/marketing-email-service
+go test -v ./... -count=1
+```
+
+### Cloudflare Worker (`worker/`)
+
+```bash
+cd worker
+npm install
+npm run typecheck
+npm test
 ```

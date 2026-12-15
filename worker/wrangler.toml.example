@@ -1,0 +1,26 @@
+name = "marketing-email-edge"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Workers Free compatible HTTP edge mode:
+# - Handles self-service preferences/unsubscribe, lightweight admin CRUD, and single-user onboarding enrollment.
+# - Heavy batch scans (/preview, /launch, /email-onboarding-batch/*) and all SMTP/email API dispatch
+#   return 503 + X-Marketing-Fallback: origin-go (defense-in-depth) and are routed by Fluxgate to the Go origin.
+# - Never bind SMTP or external mail API credentials in this Worker.
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "REPLACE_WITH_HYPERDRIVE_ID"
+# For local `wrangler dev`, configure:
+#   CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE="postgres://marketing_email_edge:...@127.0.0.1:5432/account"
+
+[vars]
+ACCOUNTS_JWKS_URL = "https://accounts.svc.plus/.well-known/jwks.json"
+# Reflects whether the backing VPS/K3s Go origin has an active mail sender configured.
+MARKETING_SENDER_READY = "true"
+MARKETING_BACKGROUND_ENABLED = "true"
+
+# Secrets (inject via CI/Vault `wrangler secret put`; never commit):
+#   npx wrangler secret put INTERNAL_SERVICE_TOKEN
+#   npx wrangler secret put JWT_ACCESS_SECRET

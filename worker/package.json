@@ -1,0 +1,22 @@
+{
+  "name": "marketing-email-edge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "hono": "^4.7.6",
+    "pg": "^8.14.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250411.0",
+    "@types/node": "^22.13.14",
+    "@types/pg": "^8.11.11",
+    "typescript": "^5.8.2"
+  }
+}

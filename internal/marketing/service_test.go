@@ -559,11 +559,12 @@ func TestAudienceClassificationAndOnboardingSequence(t *testing.T) {
 			delay = 0
 		}
 		if err := e.store.SaveOnboardingStep(ctx, EmailOnboardingStep{
-			ID:         id,
-			Enabled:    true,
-			Subject:    "Hello {{name}}",
-			Body:       "Setup guide",
-			DelayHours: delay,
+			ID:                  id,
+			Enabled:             true,
+			Subject:             "Hello {{name}}",
+			Body:                "Setup guide",
+			DelayHours:          delay,
+			SkipPaidSubscribers: id == "discover_more",
 		}, e.root.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -620,5 +621,586 @@ func TestAudienceClassificationAndOnboardingSequence(t *testing.T) {
 	e.db.Model(&EmailDelivery{}).Where("user_id = ?", e.user.ID).Count(&count)
 	if count != 0 {
 		t.Fatalf("old user backfilled into onboarding: %d", count)
+	}
+}
+
+func TestOnboardingWindowAndBatchBackfillIdempotent(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Configure steps: hello (0-24h), first_steps (24-72h), discover_more (72-168h, skipPaid=true)
+	steps, err := e.store.ListOnboardingSteps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps {
+		s.Enabled = true
+		if s.ID == "discover_more" {
+			s.SkipPaidSubscribers = true
+		}
+		if err := e.store.SaveOnboardingStep(ctx, s, e.root.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	created30hAgo := now.Add(-30 * time.Hour)
+	createAgedUser := func(name, email string) AccountUser {
+		u := AccountUser{
+			ID:            uuid.NewString(),
+			Name:          name,
+			Email:         email,
+			Role:          auth.RoleUser,
+			Active:        true,
+			EmailVerified: true,
+			CreatedAt:     created30hAgo,
+		}
+		e.dir.PutUser(u)
+		if _, err := e.store.SaveEmailPreferences(ctx, u.ID, EmailPreferences{
+			Tutorials: true,
+			Offers:    true,
+			Frequency: "important",
+		}, "account_settings"); err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+
+	freeUser := createAgedUser("Free User", "free-30h@example.com")
+	paidUser := createAgedUser("Paid User", "paid-30h@example.com")
+	teamUser := createAgedUser("Team User", "team-30h@example.com")
+
+	e.dir.PutSubscription(Subscription{
+		ID:     uuid.NewString(),
+		UserID: paidUser.ID,
+		Kind:   "subscription",
+		Status: "active",
+		Meta:   map[string]any{"expiresAt": now.Add(24 * time.Hour).Format(time.RFC3339)},
+	})
+	e.dir.PutTeam(NetworkTeam{
+		ID:         "team-30h",
+		Name:       "Team 30h",
+		Active:     true,
+		ValidFrom:  now.Add(-time.Hour),
+		ValidUntil: now.Add(24 * time.Hour),
+	})
+	e.dir.PutMembership(NetworkMembership{
+		UserID: teamUser.ID,
+		TeamID: "team-30h",
+	})
+
+	// Auto-enrollment for freeUser (30h old) must NOT enroll hello (MaxAgeHours=24).
+	e.db.Model(&EmailOnboardingStep{}).Where("id = ?", "hello").Update("activated_at", created30hAgo.Add(-time.Hour))
+	e.db.Model(&EmailOnboardingStep{}).Where("id = ?", "first_steps").Update("activated_at", created30hAgo.Add(time.Hour))
+	if err := e.svc.EnrollEmailOnboarding(ctx, &freeUser); err != nil {
+		t.Fatal(err)
+	}
+	var helloCount int64
+	e.db.Model(&EmailDelivery{}).Where("user_id = ? AND step_id = ?", freeUser.ID, "hello").Count(&helloCount)
+	if helloCount != 0 {
+		t.Fatalf("expected 30h-old user not to auto-enroll in hello (0-24h), got %d", helloCount)
+	}
+
+	// Preview batch for first_steps: must be read-only.
+	rec := e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding-batch/preview", &e.root, map[string]any{
+		"stepIds": []string{"first_steps"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var prevResp struct {
+		TotalEligible int `json:"totalEligible"`
+		Steps         []struct {
+			StepID               string `json:"stepId"`
+			Enabled              bool   `json:"enabled"`
+			WindowConfigured     bool   `json:"windowConfigured"`
+			WindowMatched        int    `json:"windowMatched"`
+			SkippedPaid          int    `json:"skippedPaid"`
+			SkippedAlreadyQueued int    `json:"skippedAlreadyQueued"`
+			SkippedIneligible    int    `json:"skippedIneligible"`
+			Eligible             int    `json:"eligible"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &prevResp); err != nil {
+		t.Fatal(err)
+	}
+	if prevResp.TotalEligible != 1 || len(prevResp.Steps) != 1 {
+		t.Fatalf("unexpected preview response: %+v", prevResp)
+	}
+	st0 := prevResp.Steps[0]
+	if !st0.Enabled || !st0.WindowConfigured || st0.WindowMatched != 4 || st0.SkippedPaid != 2 || st0.SkippedIneligible != 1 || st0.Eligible != 1 {
+		t.Fatalf("unexpected step preview stats: %+v", st0)
+	}
+	var deliveryCount int64
+	e.db.Model(&EmailDelivery{}).Count(&deliveryCount)
+	if deliveryCount != 0 || len(e.sent) != 0 {
+		t.Fatalf("preview mutated DB or sent email: deliveries=%d sent=%d", deliveryCount, len(e.sent))
+	}
+
+	// Send without confirm=true -> 400
+	rec = e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding-batch/send", &e.root, map[string]any{
+		"stepIds": []string{"first_steps"},
+		"confirm": false,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirm=false, got %d", rec.Code)
+	}
+
+	// Send when sender is not configured -> 503
+	e.svc.SetSender(NoopSender, false)
+	rec = e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding-batch/send", &e.root, map[string]any{
+		"stepIds": []string{"first_steps"},
+		"confirm": true,
+	})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when sender unconfigured, got %d", rec.Code)
+	}
+	e.svc.SetSender(SenderFunc(func(_ context.Context, msg EmailMessage) error {
+		e.sent = append(e.sent, msg)
+		return nil
+	}), true)
+
+	// Send with confirm=true -> enrolls freeUser only (1) and dispatches it (1).
+	rec = e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding-batch/send", &e.root, map[string]any{
+		"stepIds": []string{"first_steps"},
+		"confirm": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var sendResp struct {
+		Enrolled   int `json:"enrolled"`
+		Dispatched int `json:"dispatched"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &sendResp); err != nil {
+		t.Fatal(err)
+	}
+	if sendResp.Enrolled != 1 || sendResp.Dispatched != 1 || len(e.sent) != 1 || e.sent[0].To[0] != freeUser.Email {
+		t.Fatalf("unexpected send response: %+v sent=%d", sendResp, len(e.sent))
+	}
+
+	// Second send is idempotent: enrolls 0, sends nothing new.
+	rec = e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding-batch/send", &e.root, map[string]any{
+		"stepIds": []string{"first_steps"},
+		"confirm": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second send status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &sendResp); err != nil {
+		t.Fatal(err)
+	}
+	if sendResp.Enrolled != 0 || len(e.sent) != 1 {
+		t.Fatalf("second send was not idempotent: %+v sent=%d", sendResp, len(e.sent))
+	}
+
+	// Step with MaxAgeHours == 0 reports windowConfigured=false and skips users.
+	loadedSteps, _ := e.store.ListOnboardingSteps(ctx)
+	for _, s := range loadedSteps {
+		if s.ID == "hello" {
+			s.MaxAgeHours = 0
+			if err := e.store.SaveOnboardingStep(ctx, s, e.root.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rec = e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding-batch/preview", &e.root, map[string]any{"stepIds": []string{"hello"}})
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &prevResp)
+	if prevResp.Steps[0].WindowConfigured || prevResp.TotalEligible != 0 {
+		t.Fatalf("expected windowConfigured=false when maxAgeHours=0, got %+v", prevResp.Steps[0])
+	}
+}
+
+func TestOnboardingSendTimePaidSkipAndWindowExpiry(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	steps, err := e.store.ListOnboardingSteps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps {
+		s.Enabled = true
+		if s.ID == "first_steps" || s.ID == "discover_more" {
+			s.SkipPaidSubscribers = true
+		}
+		if err := e.store.SaveOnboardingStep(ctx, s, e.root.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uPaidLater := AccountUser{
+		ID: uuid.NewString(), Name: "Paid Later", Email: "paid-later@example.com",
+		Role: auth.RoleUser, Active: true, EmailVerified: true,
+		CreatedAt: now.Add(-30 * time.Hour),
+	}
+	e.dir.PutUser(uPaidLater)
+	if _, err := e.store.SaveEmailPreferences(ctx, uPaidLater.ID, EmailPreferences{Tutorials: true, Frequency: "important"}, "account_settings"); err != nil {
+		t.Fatal(err)
+	}
+	e.db.Model(&EmailOnboardingStep{}).Where("id = ?", "first_steps").Update("activated_at", uPaidLater.CreatedAt.Add(-time.Hour))
+	if err := e.svc.EnrollEmailOnboarding(ctx, &uPaidLater); err != nil {
+		t.Fatal(err)
+	}
+	e.dir.PutSubscription(Subscription{
+		ID: uuid.NewString(), UserID: uPaidLater.ID, Kind: "subscription", Status: "active",
+		Meta: map[string]any{"expiresAt": now.Add(24 * time.Hour).Format(time.RFC3339)},
+	})
+
+	uExpired := AccountUser{
+		ID: uuid.NewString(), Name: "Expired", Email: "expired@example.com",
+		Role: auth.RoleUser, Active: true, EmailVerified: true,
+		CreatedAt: now.Add(-200 * time.Hour),
+	}
+	e.dir.PutUser(uExpired)
+	if _, err := e.store.SaveEmailPreferences(ctx, uExpired.ID, EmailPreferences{Offers: true, Frequency: "important"}, "account_settings"); err != nil {
+		t.Fatal(err)
+	}
+	dExpired := NewEmailDelivery(uExpired, "", "discover_more", "Discover", "Body", "", "", "offers", "important", "free", now.Add(-time.Minute))
+	dExpired.CreatedAt = time.Now().UTC().Add(time.Second)
+	if err := e.store.InsertEmailDeliveries(ctx, []EmailDelivery{dExpired}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.svc.DispatchBatch(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sent) != 0 {
+		t.Fatalf("expected 0 sent emails, got %d", len(e.sent))
+	}
+
+	var gotPaid, gotExpired EmailDelivery
+	e.db.First(&gotPaid, "user_id = ? AND step_id = ?", uPaidLater.ID, "first_steps")
+	if gotPaid.Status != "suppressed" || gotPaid.LastError != "paid_subscriber_skipped" {
+		t.Fatalf("expected suppressed/paid_subscriber_skipped, got status=%s err=%s", gotPaid.Status, gotPaid.LastError)
+	}
+	e.db.First(&gotExpired, "id = ?", dExpired.ID)
+	if gotExpired.Status != "cancelled" || gotExpired.LastError != "window_expired" {
+		t.Fatalf("expected cancelled/window_expired, got status=%s err=%s", gotExpired.Status, gotExpired.LastError)
+	}
+}
+
+func TestOnboardingBilingualMergeAndVariables(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	shortStep := EmailOnboardingStep{
+		ID:            "hello",
+		Enabled:       true,
+		Subject:       "你好 {{name}}",
+		Body:          "中文正文\n加入 Slack：{{slack_url}}\n请查看详情",
+		ActionLabel:   "打开控制台",
+		ActionURL:     "https://console.example/panel",
+		SubjectEn:     "Hello {{name}}",
+		BodyEn:        "English body\nJoin Slack: {{slack_url}}\nSee details",
+		ActionLabelEn: "Open Console",
+		DelayHours:    0,
+		MaxAgeHours:   24,
+	}
+	subj, body, label := mergeBilingual(shortStep)
+	if subj != "你好 {{name}} | Hello {{name}}" {
+		t.Fatalf("unexpected merged subject: %q", subj)
+	}
+	wantBody := "中文正文\n加入 Slack：{{slack_url}}\n请查看详情\n\n----------------------------------------\nEnglish\n\nEnglish body\nJoin Slack: {{slack_url}}\nSee details"
+	if body != wantBody {
+		t.Fatalf("unexpected merged body:\ngot:  %q\nwant: %q", body, wantBody)
+	}
+	if label != "打开控制台 / Open Console" {
+		t.Fatalf("unexpected merged actionLabel: %q", label)
+	}
+
+	longSubjStep := shortStep
+	longSubjStep.Subject = strings.Repeat("中", 40) // 120 bytes
+	longSubjStep.SubjectEn = strings.Repeat("a", 90)
+	longSubj, _, _ := mergeBilingual(longSubjStep)
+	if longSubj != longSubjStep.Subject {
+		t.Fatalf("expected fallback to primary subject when > 200 bytes, got %q", longSubj)
+	}
+
+	steps, _ := e.store.ListOnboardingSteps(ctx)
+	for _, s := range steps {
+		if s.ID == "hello" {
+			shortStep.Version = s.Version
+			if err := e.store.SaveOnboardingStep(ctx, shortStep, e.root.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	expired := now.Add(-time.Hour)
+	settings, err := e.store.GetEmailManagementSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.SlackInviteURL = "https://join.slack.com/t/xworkmate/shared_invite/expired"
+	settings.SlackInviteExpiresAt = &expired
+	if settings, err = e.store.SaveEmailManagementSettings(ctx, settings, e.root.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	uEmptyName := AccountUser{
+		ID: uuid.NewString(), Name: "   ", Email: "alice.local@example.com",
+		Role: auth.RoleUser, Active: true, EmailVerified: true,
+		CreatedAt: now,
+	}
+	e.dir.PutUser(uEmptyName)
+	e.db.Model(&EmailOnboardingStep{}).Where("id = ?", "hello").Update("activated_at", now.Add(-time.Minute))
+	if err := e.svc.EnrollEmailOnboarding(ctx, &uEmptyName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.DispatchBatch(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sent) != 1 {
+		t.Fatalf("expected 1 email sent, got %d", len(e.sent))
+	}
+	sentExpired := e.sent[0]
+	if !strings.Contains(sentExpired.Subject, "alice.local") {
+		t.Fatalf("expected email local-part fallback in subject, got %q", sentExpired.Subject)
+	}
+	if strings.Contains(sentExpired.PlainBody, "{{slack_url}}") || strings.Contains(sentExpired.PlainBody, "加入 Slack") || strings.Contains(sentExpired.PlainBody, "Join Slack") {
+		t.Fatalf("expected expired slack lines removed from plain body, got %q", sentExpired.PlainBody)
+	}
+	if strings.Contains(sentExpired.HTMLBody, "{{slack_url}}") || strings.Contains(sentExpired.HTMLBody, "加入 Slack") || strings.Contains(sentExpired.HTMLBody, "Join Slack") {
+		t.Fatalf("expected expired slack lines removed from html body, got %q", sentExpired.HTMLBody)
+	}
+	if !strings.Contains(sentExpired.PlainBody, "打开控制台 / Open Console: https://console.example/panel") {
+		t.Fatalf("expected bilingual action label in plain body, got %q", sentExpired.PlainBody)
+	}
+
+	// Empty Slack URL also removes {{slack_url}} lines.
+	settings.SlackInviteURL = ""
+	settings.SlackInviteExpiresAt = nil
+	if settings, err = e.store.SaveEmailManagementSettings(ctx, settings, e.root.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := applyEmailVariables("Hi {{name}}\nJoin: {{slack_url}}\nBye", "Bob", settings, now); got != "Hi Bob\nBye" {
+		t.Fatalf("expected empty slack URL line removal, got %q", got)
+	}
+
+	// Active Slack URL substitutes {{slack_url}}.
+	future := now.Add(24 * time.Hour)
+	settings.SlackInviteURL = "https://join.slack.com/t/xworkmate/shared_invite/active-123"
+	settings.SlackInviteExpiresAt = &future
+	if _, err = e.store.SaveEmailManagementSettings(ctx, settings, e.root.ID); err != nil {
+		t.Fatal(err)
+	}
+	u2 := AccountUser{
+		ID: uuid.NewString(), Name: "Bob", Email: "bob@example.com",
+		Role: auth.RoleUser, Active: true, EmailVerified: true,
+		CreatedAt: now,
+	}
+	e.dir.PutUser(u2)
+	if err := e.svc.EnrollEmailOnboarding(ctx, &u2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.DispatchBatch(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sent) != 2 {
+		t.Fatalf("expected 2nd email sent, got %d", len(e.sent))
+	}
+	sentActive := e.sent[1]
+	if !strings.Contains(sentActive.PlainBody, "https://join.slack.com/t/xworkmate/shared_invite/active-123") {
+		t.Fatalf("expected active slack url substituted in plain body, got %q", sentActive.PlainBody)
+	}
+	if !strings.Contains(sentActive.HTMLBody, "https://join.slack.com/t/xworkmate/shared_invite/active-123") {
+		t.Fatalf("expected active slack url substituted in html body, got %q", sentActive.HTMLBody)
+	}
+}
+
+func TestOnboardingFrequencyExemptionAndIndependentDiscoverMore(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	steps, err := e.store.ListOnboardingSteps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range steps {
+		switch s.ID {
+		case "hello":
+			s.Enabled = true
+		case "first_steps":
+			s.Enabled = false
+		case "discover_more":
+			s.Enabled = true
+			s.SkipPaidSubscribers = true
+		}
+		if err := e.store.SaveOnboardingStep(ctx, s, e.root.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	u := AccountUser{
+		ID: uuid.NewString(), Name: "Journey User", Email: "journey@example.com",
+		Role: auth.RoleUser, Active: true, EmailVerified: true,
+		CreatedAt: now.Add(-70 * time.Hour),
+	}
+	e.dir.PutUser(u)
+	if _, err := e.store.SaveEmailPreferences(ctx, u.ID, EmailPreferences{
+		ProductUpdates: true, Tutorials: true, Offers: true, Frequency: "monthly",
+	}, "account_settings"); err != nil {
+		t.Fatal(err)
+	}
+
+	dFirst := NewEmailDelivery(u, "", "first_steps", "First Steps", "Tutorial body", "", "", "tutorials", "important", "all", now.Add(-time.Minute))
+	dDiscover := NewEmailDelivery(u, "", "discover_more", "Discover More", "Offer body", "Upgrade", "https://xconnect.svc.plus/panel/subscription", "offers", "important", "free", now.Add(-time.Minute))
+	if err := e.store.InsertEmailDeliveries(ctx, []EmailDelivery{dFirst, dDiscover}); err != nil {
+		t.Fatal(err)
+	}
+	steps, _ = e.store.ListOnboardingSteps(ctx)
+	for _, s := range steps {
+		if s.ID == "first_steps" {
+			s.Enabled = true
+			if err := e.store.SaveOnboardingStep(ctx, s, e.root.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	e.db.Model(&EmailOnboardingStep{}).Where("id IN ?", []string{"first_steps", "discover_more"}).Update("activated_at", now.Add(-time.Hour))
+
+	if _, err := e.svc.DispatchBatch(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sent) != 2 {
+		t.Fatalf("expected both first_steps and discover_more to send in same week despite monthly frequency, got %d", len(e.sent))
+	}
+	for _, msg := range e.sent {
+		if !strings.HasPrefix(msg.Subject, "AD:") || msg.UnsubscribeURL == "" {
+			t.Fatalf("marketing onboarding message missing AD prefix or unsubscribe URL: %+v", msg)
+		}
+	}
+	avail, err := e.store.EmailFrequencyAvailable(ctx, u.ID, "monthly", now)
+	if err != nil || avail {
+		t.Fatalf("expected onboarding marketing emails to count toward campaign frequency cap, avail=%v err=%v", avail, err)
+	}
+
+	// Verify discover_more sends independently of suppressed first_steps.
+	u2 := AccountUser{
+		ID: uuid.NewString(), Name: "Offer Only", Email: "offer-only@example.com",
+		Role: auth.RoleUser, Active: true, EmailVerified: true,
+		CreatedAt: now.Add(-80 * time.Hour),
+	}
+	e.dir.PutUser(u2)
+	if _, err := e.store.SaveEmailPreferences(ctx, u2.ID, EmailPreferences{Offers: true, Frequency: "important"}, "account_settings"); err != nil {
+		t.Fatal(err)
+	}
+	supFirst := NewEmailDelivery(u2, "", "first_steps", "First", "Body", "", "", "tutorials", "important", "all", now.Add(-time.Minute))
+	supFirst.Status = "suppressed"
+	d2 := NewEmailDelivery(u2, "", "discover_more", "Discover", "Offer", "", "", "offers", "important", "free", now.Add(-time.Minute))
+	if err := e.store.InsertEmailDeliveries(ctx, []EmailDelivery{supFirst, d2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.DispatchBatch(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sent) != 3 || e.sent[2].To[0] != u2.Email {
+		t.Fatalf("expected discover_more to send independently of suppressed first_steps, sent=%d", len(e.sent))
+	}
+}
+
+func TestOnboardingAndManagementValidationErrors(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+
+	// ListOnboardingStepsReadOnly must not persist missing rows.
+	roSteps, err := e.store.ListOnboardingStepsReadOnly(ctx)
+	if err != nil || len(roSteps) != 3 {
+		t.Fatalf("expected 3 read-only steps, got %d err=%v", len(roSteps), err)
+	}
+	var persisted int64
+	e.db.Model(&EmailOnboardingStep{}).Count(&persisted)
+	if persisted != 0 {
+		t.Fatalf("ListOnboardingStepsReadOnly mutated DB: %d", persisted)
+	}
+
+	steps, err := e.store.ListOnboardingSteps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]EmailOnboardingStep{}
+	for _, s := range steps {
+		byID[s.ID] = s
+	}
+	if !byID["discover_more"].SkipPaidSubscribers || byID["discover_more"].Enabled || byID["discover_more"].MaxAgeHours != 168 {
+		t.Fatalf("unexpected discover_more defaults: %+v", byID["discover_more"])
+	}
+
+	// 1. maxAgeHours <= delayHours
+	badWindow := byID["first_steps"]
+	badWindow.MaxAgeHours = 24
+	rec := e.request(t, http.MethodPut, "/api/auth/admin/email-onboarding/first_steps", &e.root, badWindow)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for maxAgeHours <= delayHours, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. discover_more with skipPaidSubscribers=false
+	badDiscover := byID["discover_more"]
+	badDiscover.SkipPaidSubscribers = false
+	rec = e.request(t, http.MethodPut, "/api/auth/admin/email-onboarding/discover_more", &e.root, badDiscover)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for discover_more skipPaidSubscribers=false, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Unmatched subjectEn / bodyEn
+	badBilingual := byID["hello"]
+	badBilingual.SubjectEn = "Only English subject"
+	badBilingual.BodyEn = ""
+	rec = e.request(t, http.MethodPut, "/api/auth/admin/email-onboarding/hello", &e.root, badBilingual)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unmatched subjectEn/bodyEn, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. actionLabelEn without actionUrl
+	badActionEn := byID["hello"]
+	badActionEn.ActionLabel = ""
+	badActionEn.ActionURL = ""
+	badActionEn.ActionLabelEn = "Open"
+	rec = e.request(t, http.MethodPut, "/api/auth/admin/email-onboarding/hello", &e.root, badActionEn)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for actionLabelEn without actionUrl, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 5. Invalid slackInviteUrl cases and valid optional slackInviteUrl
+	settings, err := e.store.GetEmailManagementSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badSlack := range []string{
+		"http://join.slack.com/t/abc",
+		"https://evil.example.com/t/abc",
+		"https://slack.com/t/abc",
+		"https://user:pass@join.slack.com/t/abc",
+		"https://join.slack.com/t/abc\nfoo",
+	} {
+		invalid := settings
+		invalid.SlackInviteURL = badSlack
+		rec = e.request(t, http.MethodPut, "/api/auth/admin/email-management", &e.root, invalid)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid slackInviteUrl %q, got %d (%s)", badSlack, rec.Code, rec.Body.String())
+		}
+	}
+
+	exp := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Second)
+	valid := settings
+	valid.SlackInviteURL = "https://workspace.slack.com/join/shared_invite/zt-123"
+	valid.SlackInviteExpiresAt = &exp
+	rec = e.request(t, http.MethodPut, "/api/auth/admin/email-management", &e.root, valid)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid slackInviteUrl, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var savedSettings EmailManagementSettings
+	if err := json.Unmarshal(rec.Body.Bytes(), &savedSettings); err != nil {
+		t.Fatal(err)
+	}
+	if savedSettings.SlackInviteURL != valid.SlackInviteURL || savedSettings.SlackInviteExpiresAt == nil {
+		t.Fatalf("unexpected saved settings: %+v", savedSettings)
 	}
 }
