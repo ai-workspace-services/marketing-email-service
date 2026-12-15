@@ -91,6 +91,14 @@ func (s *Service) SetSender(sender Sender, configured bool) {
 	s.senderConfigured = configured
 }
 
+// SendEmail delivers a single constructed email via the configured sender.
+func (s *Service) SendEmail(ctx context.Context, msg EmailMessage) error {
+	if s == nil || !s.senderConfigured || s.sender == nil {
+		return errors.New("smtp_unavailable")
+	}
+	return s.sender.Send(ctx, msg)
+}
+
 func onboardingCategory(id string) string {
 	switch id {
 	case "hello":

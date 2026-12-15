@@ -1284,3 +1284,53 @@ func TestEmailManagementOptionalPostalAddress(t *testing.T) {
 		t.Fatalf("unexpected formatted identity: %q", got)
 	}
 }
+
+func TestOnboardingTestSend(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+
+	rec := e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding/hello/test-send", &e.root, map[string]any{
+		"email": "not-an-email",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid email, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	settings, err := e.store.GetEmailManagementSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	settings.SlackInviteURL = "https://join.slack.com/share/test-invite"
+	settings.SlackInviteExpiresAt = &exp
+	if _, err := e.store.SaveEmailManagementSettings(ctx, settings, e.root.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = e.request(t, http.MethodPost, "/api/auth/admin/email-onboarding/hello/test-send", &e.root, map[string]any{
+		"email": "156405189@qq.com",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from test-send, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if len(e.sent) != 1 {
+		t.Fatalf("expected 1 sent test email, got %d", len(e.sent))
+	}
+	msg := e.sent[0]
+	if len(msg.To) != 1 || msg.To[0] != "156405189@qq.com" {
+		t.Fatalf("unexpected recipient: %+v", msg.To)
+	}
+	if !strings.HasPrefix(msg.Subject, "[TEST] ") {
+		t.Fatalf("expected [TEST] subject prefix, got %q", msg.Subject)
+	}
+	if !strings.Contains(msg.PlainBody, "156405189") || !strings.Contains(msg.PlainBody, "https://join.slack.com/share/test-invite") {
+		t.Fatalf("expected resolved name and slack_url in plain body, got %q", msg.PlainBody)
+	}
+	var deliveryCount int64
+	if err := e.db.Model(&EmailDelivery{}).Count(&deliveryCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if deliveryCount != 0 {
+		t.Fatalf("expected 0 enqueued deliveries after test-send, got %d", deliveryCount)
+	}
+}

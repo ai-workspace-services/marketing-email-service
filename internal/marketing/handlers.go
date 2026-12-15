@@ -62,6 +62,7 @@ func RegisterRoutes(r *gin.Engine, s Server) {
 		admin.POST("/email-dispatch", s.dispatchEmails)
 		admin.GET("/email-onboarding", s.getEmailOnboarding)
 		admin.PUT("/email-onboarding/:stepId", s.putEmailOnboarding)
+		admin.POST("/email-onboarding/:stepId/test-send", s.testSendEmailOnboarding)
 		admin.POST("/email-onboarding-batch/preview", s.previewEmailOnboardingBatch)
 		admin.POST("/email-onboarding-batch/send", s.sendEmailOnboardingBatch)
 		admin.GET("/email-suppressions", s.manageEmailSuppressions)
