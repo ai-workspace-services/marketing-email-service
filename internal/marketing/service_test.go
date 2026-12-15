@@ -719,6 +719,18 @@ func TestOnboardingWindowAndBatchBackfillIdempotent(t *testing.T) {
 			SkippedAlreadyQueued int    `json:"skippedAlreadyQueued"`
 			SkippedIneligible    int    `json:"skippedIneligible"`
 			Eligible             int    `json:"eligible"`
+			Recipients           []struct {
+				UserID    string `json:"userId"`
+				Name      string `json:"name"`
+				Email     string `json:"email"`
+				CreatedAt string `json:"createdAt"`
+			} `json:"recipients"`
+			RenderedPreview *struct {
+				Subject     string `json:"subject"`
+				Body        string `json:"body"`
+				ActionLabel string `json:"actionLabel"`
+				ActionURL   string `json:"actionUrl"`
+			} `json:"renderedPreview"`
 		} `json:"steps"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &prevResp); err != nil {
@@ -730,6 +742,15 @@ func TestOnboardingWindowAndBatchBackfillIdempotent(t *testing.T) {
 	st0 := prevResp.Steps[0]
 	if !st0.Enabled || !st0.WindowConfigured || st0.WindowMatched != 4 || st0.SkippedPaid != 2 || st0.SkippedIneligible != 1 || st0.Eligible != 1 {
 		t.Fatalf("unexpected step preview stats: %+v", st0)
+	}
+	if len(st0.Recipients) != 1 || st0.Recipients[0].UserID != freeUser.ID || st0.Recipients[0].Email != freeUser.Email || st0.Recipients[0].Name != "Free User" || st0.Recipients[0].CreatedAt == "" {
+		t.Fatalf("unexpected preview recipients: %+v", st0.Recipients)
+	}
+	if st0.RenderedPreview == nil || st0.RenderedPreview.Subject == "" || st0.RenderedPreview.Body == "" {
+		t.Fatalf("expected renderedPreview on enabled step preview: %+v", st0.RenderedPreview)
+	}
+	if strings.Contains(st0.RenderedPreview.Subject, "{{name}}") || strings.Contains(st0.RenderedPreview.Body, "{{name}}") || strings.Contains(st0.RenderedPreview.Body, "{{slack_url}}") {
+		t.Fatalf("expected variables substituted in renderedPreview: %+v", st0.RenderedPreview)
 	}
 	var deliveryCount int64
 	e.db.Model(&EmailDelivery{}).Count(&deliveryCount)
