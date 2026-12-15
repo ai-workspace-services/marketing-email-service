@@ -581,7 +581,10 @@ func (s Server) getEmailOnboarding(c *gin.Context) {
 		emailCampaignError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"steps": rows})
+	c.JSON(http.StatusOK, gin.H{
+		"steps":   rows,
+		"presets": DefaultOnboardingSteps(time.Now().UTC()),
+	})
 }
 
 func (s Server) putEmailOnboarding(c *gin.Context) {

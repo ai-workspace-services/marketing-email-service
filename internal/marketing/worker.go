@@ -173,11 +173,22 @@ func RenderAnnouncement(subject, body, label, link, name string) (string, string
 	return plain, rendered
 }
 
+// formatEmailIdentity formats the footer sender identity, omitting empty optional fields.
+func formatEmailIdentity(settings EmailManagementSettings) string {
+	parts := make([]string, 0, 3)
+	for _, v := range []string{settings.CompanyName, settings.PostalAddress, settings.ContactEmail} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 // RenderMarketingFooter renders the compliance footer with preference and unsubscribe links.
 func RenderMarketingFooter(settings EmailManagementSettings, prefURL, unsubURL string) (string, string) {
 	reason := "你收到此邮件，是因为你已订阅相应类别的产品更新与优惠。"
 	notice := "退订不会取消套餐；必要的账户、安全与账单通知仍会发送。"
-	identity := settings.CompanyName + " · " + settings.PostalAddress + " · " + settings.ContactEmail
+	identity := formatEmailIdentity(settings)
 	plain := reason + "\n管理邮件偏好：" + prefURL + "\n取消全部营销邮件：" + unsubURL + "\n" + notice + "\n" + identity
 	body := "<footer><p>" + reason + "</p><p><a href=\"" + html.EscapeString(prefURL) + "\">管理邮件偏好</a> · <a href=\"" + html.EscapeString(unsubURL) + "\">取消全部营销邮件</a></p><p>" + notice + "</p><p>" + html.EscapeString(identity) + "</p></footer>"
 	return plain, body
@@ -697,7 +708,7 @@ func (s *Service) ProcessDelivery(ctx context.Context, row EmailDelivery) error 
 			return finish("retry", "preference_link_unavailable")
 		}
 		link := settings.ConsoleURL + "/email/preferences?key=" + token
-		identity := settings.CompanyName + " · " + settings.PostalAddress + " · " + settings.ContactEmail
+		identity := formatEmailIdentity(settings)
 		msg.PlainBody += "\n\n管理邮件偏好：" + link + "\n" + identity
 		msg.HTMLBody += "<footer><a href=\"" + html.EscapeString(link) + "\">管理邮件偏好</a><p>" + html.EscapeString(identity) + "</p></footer>"
 	}

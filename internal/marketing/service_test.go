@@ -1225,3 +1225,62 @@ func TestOnboardingAndManagementValidationErrors(t *testing.T) {
 		t.Fatalf("unexpected saved settings: %+v", savedSettings)
 	}
 }
+
+func TestDefaultOnboardingPresetsAndHandler(t *testing.T) {
+	e := newTestEnv(t)
+
+	presets := DefaultOnboardingSteps(time.Now().UTC())
+	if len(presets) != 3 {
+		t.Fatalf("expected 3 onboarding presets, got %d", len(presets))
+	}
+	for _, preset := range presets {
+		if err := ValidateOnboardingStep(preset); err != nil {
+			t.Fatalf("preset %q failed ValidateOnboardingStep: %v", preset.ID, err)
+		}
+		if strings.TrimSpace(preset.SubjectEn) == "" || strings.TrimSpace(preset.BodyEn) == "" || strings.TrimSpace(preset.ActionLabelEn) == "" {
+			t.Fatalf("preset %q missing English fields: %+v", preset.ID, preset)
+		}
+		if preset.MaxAgeHours <= preset.DelayHours {
+			t.Fatalf("preset %q invalid window %d..%d", preset.ID, preset.DelayHours, preset.MaxAgeHours)
+		}
+	}
+
+	rec := e.request(t, http.MethodGet, "/api/auth/admin/email-onboarding", &e.root, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from GET email-onboarding, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Steps   []EmailOnboardingStep `json:"steps"`
+		Presets []EmailOnboardingStep `json:"presets"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Steps) != 3 || len(payload.Presets) != 3 {
+		t.Fatalf("expected 3 steps and 3 presets, got %d steps, %d presets", len(payload.Steps), len(payload.Presets))
+	}
+	if payload.Presets[0].ID != "hello" || payload.Presets[0].MaxAgeHours != 24 || payload.Presets[0].SkipPaidSubscribers {
+		t.Fatalf("unexpected hello preset: %+v", payload.Presets[0])
+	}
+	if payload.Presets[1].ID != "first_steps" || payload.Presets[1].MaxAgeHours != 72 || !payload.Presets[1].SkipPaidSubscribers {
+		t.Fatalf("unexpected first_steps preset: %+v", payload.Presets[1])
+	}
+	if payload.Presets[2].ID != "discover_more" || payload.Presets[2].MaxAgeHours != 168 || !payload.Presets[2].SkipPaidSubscribers || payload.Presets[2].ActionURL != "https://xconnect.svc.plus/panel/subscription" {
+		t.Fatalf("unexpected discover_more preset: %+v", payload.Presets[2])
+	}
+}
+
+func TestEmailManagementOptionalPostalAddress(t *testing.T) {
+	s, err := ValidateEmailManagementSettings(EmailManagementSettings{
+		CompanyName:   "XWork Technologies LLC",
+		PostalAddress: "",
+		ContactEmail:  "support@xworktech.com",
+		ConsoleURL:    "https://xconnect.svc.plus",
+	})
+	if err != nil {
+		t.Fatalf("expected empty postalAddress to be valid, got: %v", err)
+	}
+	if got := formatEmailIdentity(s); got != "XWork Technologies LLC · support@xworktech.com" {
+		t.Fatalf("unexpected formatted identity: %q", got)
+	}
+}
