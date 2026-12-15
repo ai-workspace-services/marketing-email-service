@@ -180,11 +180,11 @@ func TestSMTPSenderLiveMockServer(t *testing.T) {
 	_, _ = fmt.Sscanf(portStr, "%d", &port)
 
 	sender, err := NewSMTPSender(SMTPConfig{
-		Host:     host,
-		Port:     port,
-		From:     "Marketing <marketing@example.com>",
-		TLSMode:  TLSModeNone,
-		Timeout:  3 * time.Second,
+		Host:    host,
+		Port:    port,
+		From:    "Marketing <marketing@example.com>",
+		TLSMode: TLSModeNone,
+		Timeout: 3 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)

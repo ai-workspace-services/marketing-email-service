@@ -118,10 +118,16 @@ type EmailMessage struct {
 	UnsubscribeURL string
 }
 
-// Sender sends prepared email messages over SMTP.
+// Sender sends prepared email messages from the VPS/K3s Go service.
+// Default implementations use SMTP (STARTTLS/implicit TLS); future VPS-side
+// HTTP mail API proxy adapters (e.g., Resend or Gmail REST API) can implement
+// this interface without exposing mail credentials to the Cloudflare Worker edge.
 type Sender interface {
 	Send(ctx context.Context, msg EmailMessage) error
 }
+
+// EmailSender aliases Sender for contract clarity across split service boundaries.
+type EmailSender = Sender
 
 // SenderFunc adapts a function to the Sender interface.
 type SenderFunc func(ctx context.Context, msg EmailMessage) error

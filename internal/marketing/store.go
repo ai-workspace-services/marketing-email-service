@@ -124,6 +124,24 @@ func ValidateEmailManagementSettings(settings EmailManagementSettings) (EmailMan
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return settings, errors.New("console URL must be an HTTPS origin")
 	}
+	settings.SlackInviteURL = strings.TrimSpace(settings.SlackInviteURL)
+	if settings.SlackInviteURL != "" {
+		if strings.ContainsAny(settings.SlackInviteURL, "\r\n") {
+			return settings, errors.New("Slack invite URL must not contain line breaks")
+		}
+		su, err := url.Parse(settings.SlackInviteURL)
+		host := ""
+		if su != nil {
+			host = strings.ToLower(su.Hostname())
+		}
+		if err != nil || su.Scheme != "https" || su.User != nil || (host != "join.slack.com" && !(strings.HasSuffix(host, ".slack.com") && len(host) > len(".slack.com"))) {
+			return settings, errors.New("Slack invite URL must be an HTTPS slack.com URL")
+		}
+	}
+	if settings.SlackInviteExpiresAt != nil {
+		t := settings.SlackInviteExpiresAt.UTC()
+		settings.SlackInviteExpiresAt = &t
+	}
 	return settings, nil
 }
 
@@ -290,6 +308,35 @@ func (s *Store) ListEmailDeliveries(ctx context.Context, campaignID string) ([]E
 	return rows, err
 }
 
+func defaultOnboardingSteps(now time.Time) []EmailOnboardingStep {
+	return []EmailOnboardingStep{
+		{ID: "hello", Version: 1, Enabled: true, Subject: "Hello, welcome to XWorkmate", Body: "Your account is ready. Review account settings, security options and your current plan to get started.", DelayHours: 0, MaxAgeHours: 24, ActivatedAt: now, UpdatedAt: now},
+		{ID: "first_steps", Version: 1, Enabled: true, Subject: "Your first steps", Body: "Open the regional entry pool, choose an entry available to your account, and connect in the app.", DelayHours: 24, MaxAgeHours: 72, ActivatedAt: now, UpdatedAt: now},
+		{ID: "discover_more", Version: 1, Enabled: true, Subject: "Discover more", Body: "After basic setup, visit integrations to connect the services you use.", DelayHours: 72, MaxAgeHours: 168, SkipPaidSubscribers: true, ActivatedAt: now, UpdatedAt: now},
+	}
+}
+
+// ListOnboardingStepsReadOnly returns persisted onboarding steps merged in memory with defaults without writing.
+func (s *Store) ListOnboardingStepsReadOnly(ctx context.Context) ([]EmailOnboardingStep, error) {
+	if s == nil || s.db == nil {
+		return nil, ErrStoreNotInitialized
+	}
+	rows := []EmailOnboardingStep{}
+	if err := s.db.WithContext(ctx).Order("delay_hours ASC, id ASC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	existing := make(map[string]struct{}, len(rows))
+	for _, r := range rows {
+		existing[r.ID] = struct{}{}
+	}
+	for _, def := range defaultOnboardingSteps(time.Now().UTC()) {
+		if _, ok := existing[def.ID]; !ok {
+			rows = append(rows, def)
+		}
+	}
+	return rows, nil
+}
+
 // ListOnboardingSteps queries existing onboarding steps first and inserts only missing defaults.
 // When all default steps already exist, it performs zero write statements.
 func (s *Store) ListOnboardingSteps(ctx context.Context) ([]EmailOnboardingStep, error) {
@@ -304,12 +351,7 @@ func (s *Store) ListOnboardingSteps(ctx context.Context) ([]EmailOnboardingStep,
 	for _, r := range rows {
 		existing[r.ID] = struct{}{}
 	}
-	now := time.Now().UTC()
-	defaults := []EmailOnboardingStep{
-		{ID: "hello", Version: 1, Enabled: true, Subject: "Hello, welcome to XWorkmate", Body: "Your account is ready. Review account settings, security options and your current plan to get started.", DelayHours: 0, ActivatedAt: now, UpdatedAt: now},
-		{ID: "first_steps", Version: 1, Enabled: true, Subject: "Your first steps", Body: "Open the regional entry pool, choose an entry available to your account, and connect in the app.", DelayHours: 24, ActivatedAt: now, UpdatedAt: now},
-		{ID: "discover_more", Version: 1, Enabled: true, Subject: "Discover more", Body: "After basic setup, visit integrations to connect the services you use.", DelayHours: 72, ActivatedAt: now, UpdatedAt: now},
-	}
+	defaults := defaultOnboardingSteps(time.Now().UTC())
 	inserted := false
 	for i := range defaults {
 		if _, ok := existing[defaults[i].ID]; ok {
@@ -327,14 +369,45 @@ func (s *Store) ListOnboardingSteps(ctx context.Context) ([]EmailOnboardingStep,
 	return rows, err
 }
 
-func (s *Store) SaveOnboardingStep(ctx context.Context, step EmailOnboardingStep, actor string) error {
+// ValidateOnboardingStep validates onboarding step scheduling, audience skip rules, and bilingual fields.
+func ValidateOnboardingStep(step EmailOnboardingStep) error {
 	if step.ID != "hello" && step.ID != "first_steps" && step.ID != "discover_more" {
 		return errors.New("invalid onboarding step")
 	}
 	if step.DelayHours < 0 || step.DelayHours > 720 || (step.ID == "hello" && step.DelayHours != 0) || (step.ID != "hello" && step.DelayHours < 24) {
 		return errors.New("Hello is immediate; tutorial delay must be 24–720 hours")
 	}
+	if step.MaxAgeHours != 0 && (step.MaxAgeHours <= step.DelayHours || step.MaxAgeHours > 720) {
+		return errors.New("maxAgeHours must be 0 or greater than delayHours and at most 720")
+	}
+	if step.ID == "discover_more" && !step.SkipPaidSubscribers {
+		return errors.New("discover_more must skip paid subscribers")
+	}
 	if err := ValidateEmailContent(step.Subject, step.Body, step.ActionLabel, step.ActionURL); err != nil {
+		return err
+	}
+	hasSubjectEn := strings.TrimSpace(step.SubjectEn) != ""
+	hasBodyEn := strings.TrimSpace(step.BodyEn) != ""
+	if (step.SubjectEn != "" && !hasSubjectEn) || (step.BodyEn != "" && !hasBodyEn) || (hasSubjectEn != hasBodyEn) {
+		return errors.New("subjectEn and bodyEn must either both be empty or both be non-empty")
+	}
+	if len(step.SubjectEn) > 200 || strings.ContainsAny(step.SubjectEn, "\r\n") {
+		return errors.New("English subject must be at most 200 bytes without line breaks")
+	}
+	if len(step.BodyEn) > 12000 {
+		return errors.New("English body must be at most 12000 bytes")
+	}
+	if len(step.ActionLabelEn) > 120 || (step.ActionLabelEn != "" && strings.TrimSpace(step.ActionLabelEn) == "") {
+		return errors.New("English action label must be at most 120 bytes")
+	}
+	if step.ActionLabelEn != "" && step.ActionURL == "" {
+		return errors.New("actionLabelEn requires actionUrl")
+	}
+	return nil
+}
+
+func (s *Store) SaveOnboardingStep(ctx context.Context, step EmailOnboardingStep, actor string) error {
+	if err := ValidateOnboardingStep(step); err != nil {
 		return err
 	}
 	if s == nil || s.db == nil {
@@ -373,16 +446,21 @@ func (s *Store) SaveOnboardingStep(ctx context.Context, step EmailOnboardingStep
 		result := tx.Model(&EmailOnboardingStep{}).
 			Where("id = ? AND version = ?", step.ID, step.Version).
 			Updates(map[string]any{
-				"version":      step.Version + 1,
-				"enabled":      step.Enabled,
-				"subject":      step.Subject,
-				"body":         step.Body,
-				"action_label": step.ActionLabel,
-				"action_url":   step.ActionURL,
-				"delay_hours":  step.DelayHours,
-				"activated_at": step.ActivatedAt,
-				"updated_by":   actor,
-				"updated_at":   now,
+				"version":               step.Version + 1,
+				"enabled":               step.Enabled,
+				"subject":               step.Subject,
+				"body":                  step.Body,
+				"action_label":          step.ActionLabel,
+				"action_url":            step.ActionURL,
+				"subject_en":            step.SubjectEn,
+				"body_en":               step.BodyEn,
+				"action_label_en":       step.ActionLabelEn,
+				"delay_hours":           step.DelayHours,
+				"max_age_hours":         step.MaxAgeHours,
+				"skip_paid_subscribers": step.SkipPaidSubscribers,
+				"activated_at":          step.ActivatedAt,
+				"updated_by":            actor,
+				"updated_at":            now,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -395,13 +473,42 @@ func (s *Store) SaveOnboardingStep(ctx context.Context, step EmailOnboardingStep
 }
 
 func (s *Store) InsertEmailDeliveries(ctx context.Context, rows []EmailDelivery) error {
+	_, err := s.InsertEmailDeliveriesCount(ctx, rows)
+	return err
+}
+
+func (s *Store) InsertEmailDeliveriesCount(ctx context.Context, rows []EmailDelivery) (int, error) {
 	if len(rows) == 0 {
-		return nil
+		return 0, nil
 	}
 	if s == nil || s.db == nil {
-		return ErrStoreNotInitialized
+		return 0, ErrStoreNotInitialized
 	}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 100).Error
+	var inserted int64
+	for start := 0; start < len(rows); start += 100 {
+		end := start + 100
+		if end > len(rows) {
+			end = len(rows)
+		}
+		batch := rows[start:end]
+		result := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&batch)
+		if result.Error != nil {
+			return int(inserted), result.Error
+		}
+		inserted += result.RowsAffected
+	}
+	return int(inserted), nil
+}
+
+func (s *Store) OnboardingDeliveryExists(ctx context.Context, stepID, userID string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, ErrStoreNotInitialized
+	}
+	var n int64
+	err := s.db.WithContext(ctx).Model(&EmailDelivery{}).
+		Where("campaign_id = ? AND step_id = ? AND user_id = ?", "", stepID, userID).
+		Count(&n).Error
+	return n > 0, err
 }
 
 func (s *Store) EmailSuppressed(ctx context.Context, email string) (bool, error) {
@@ -687,11 +794,8 @@ func (s *Store) DeferEmailDelivery(ctx context.Context, row EmailDelivery, due t
 
 func (s *Store) OnboardingPredecessorSent(ctx context.Context, row EmailDelivery) (bool, error) {
 	previous := ""
-	switch row.StepID {
-	case "first_steps":
+	if row.StepID == "first_steps" {
 		previous = "hello"
-	case "discover_more":
-		previous = "first_steps"
 	}
 	if previous == "" {
 		return true, nil
@@ -744,11 +848,13 @@ func (s *Store) GetEmailManagementSettings(ctx context.Context) (EmailManagement
 		return EmailManagementSettings{}, nil
 	}
 	return EmailManagementSettings{
-		Version:       row.Version,
-		CompanyName:   row.CompanyName,
-		PostalAddress: row.PostalAddress,
-		ContactEmail:  row.ContactEmail,
-		ConsoleURL:    row.ConsoleURL,
+		Version:              row.Version,
+		CompanyName:          row.CompanyName,
+		PostalAddress:        row.PostalAddress,
+		ContactEmail:         row.ContactEmail,
+		ConsoleURL:           row.ConsoleURL,
+		SlackInviteURL:       row.SlackInviteURL,
+		SlackInviteExpiresAt: row.SlackInviteExpiresAt,
 	}, err
 }
 
@@ -761,14 +867,16 @@ func (s *Store) SaveEmailManagementSettings(ctx context.Context, settings EmailM
 		return settings, ErrStoreNotInitialized
 	}
 	row := EmailManagementSetting{
-		ID:            "default",
-		Version:       settings.Version + 1,
-		CompanyName:   settings.CompanyName,
-		PostalAddress: settings.PostalAddress,
-		ContactEmail:  settings.ContactEmail,
-		ConsoleURL:    settings.ConsoleURL,
-		UpdatedBy:     actor,
-		UpdatedAt:     time.Now().UTC(),
+		ID:                   "default",
+		Version:              settings.Version + 1,
+		CompanyName:          settings.CompanyName,
+		PostalAddress:        settings.PostalAddress,
+		ContactEmail:         settings.ContactEmail,
+		ConsoleURL:           settings.ConsoleURL,
+		SlackInviteURL:       settings.SlackInviteURL,
+		SlackInviteExpiresAt: settings.SlackInviteExpiresAt,
+		UpdatedBy:            actor,
+		UpdatedAt:            time.Now().UTC(),
 	}
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if settings.Version == 0 {
@@ -784,13 +892,15 @@ func (s *Store) SaveEmailManagementSettings(ctx context.Context, settings EmailM
 		result := tx.Model(&EmailManagementSetting{}).
 			Where("id = ? AND version = ?", "default", settings.Version).
 			Updates(map[string]any{
-				"version":        row.Version,
-				"company_name":   row.CompanyName,
-				"postal_address": row.PostalAddress,
-				"contact_email":  row.ContactEmail,
-				"console_url":    row.ConsoleURL,
-				"updated_by":     actor,
-				"updated_at":     row.UpdatedAt,
+				"version":                 row.Version,
+				"company_name":            row.CompanyName,
+				"postal_address":          row.PostalAddress,
+				"contact_email":           row.ContactEmail,
+				"console_url":             row.ConsoleURL,
+				"slack_invite_url":        row.SlackInviteURL,
+				"slack_invite_expires_at": row.SlackInviteExpiresAt,
+				"updated_by":              actor,
+				"updated_at":              row.UpdatedAt,
 			})
 		if result.Error != nil {
 			return result.Error

@@ -62,6 +62,8 @@ func RegisterRoutes(r *gin.Engine, s Server) {
 		admin.POST("/email-dispatch", s.dispatchEmails)
 		admin.GET("/email-onboarding", s.getEmailOnboarding)
 		admin.PUT("/email-onboarding/:stepId", s.putEmailOnboarding)
+		admin.POST("/email-onboarding-batch/preview", s.previewEmailOnboardingBatch)
+		admin.POST("/email-onboarding-batch/send", s.sendEmailOnboardingBatch)
 		admin.GET("/email-suppressions", s.manageEmailSuppressions)
 		admin.PUT("/email-suppressions", s.manageEmailSuppressions)
 		admin.GET("/email-management", emailPreferencePrivacy, s.getEmailManagement)
@@ -587,7 +589,7 @@ func (s Server) putEmailOnboarding(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 20*1024)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64*1024)
 	var row EmailOnboardingStep
 	if c.ShouldBindJSON(&row) != nil {
 		respondError(c, http.StatusBadRequest, "invalid_request", "invalid onboarding step")
