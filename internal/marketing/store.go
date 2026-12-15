@@ -113,8 +113,11 @@ func ValidateEmailManagementSettings(settings EmailManagementSettings) (EmailMan
 	settings.PostalAddress = strings.TrimSpace(settings.PostalAddress)
 	settings.ContactEmail = strings.TrimSpace(settings.ContactEmail)
 	settings.ConsoleURL = strings.TrimRight(strings.TrimSpace(settings.ConsoleURL), "/")
-	if settings.CompanyName == "" || len(settings.CompanyName) > 200 || settings.PostalAddress == "" || len(settings.PostalAddress) > 1000 {
-		return settings, errors.New("company name and postal address are required")
+	if settings.CompanyName == "" || len(settings.CompanyName) > 200 {
+		return settings, errors.New("company name is required")
+	}
+	if len(settings.PostalAddress) > 1000 {
+		return settings, errors.New("postal address must be at most 1000 characters")
 	}
 	address, err := mail.ParseAddress(settings.ContactEmail)
 	if err != nil || address.Address != settings.ContactEmail || strings.ContainsAny(settings.ContactEmail, "\r\n") {
