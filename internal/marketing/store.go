@@ -369,19 +369,24 @@ The XWorkmate team`,
 			ID:      "first_steps",
 			Version: 1,
 			Enabled: true,
-			Subject: "上手与排查：XConnect 客户端使用与常见连接排查",
+			Subject: "上手与排查：XConnect 客户端核心用法与 3 步自检",
 			Body: `{{name}}，你好：
 
-用 ChatGPT、Gemini、Claude 做开发和调研，稳定连接最关键。直接打开 XConnect 客户端即可快速上手：
+用 ChatGPT、Gemini、Claude 做开发和调研，稳定连接最关键。下面直接用 XConnect 客户端自带功能，2 分钟完成上手与排障：
 
-【XConnect 客户端使用】
-1. 登录与选线：打开 XConnect 客户端登录本账号，选择可用节点并开启连接，首页可实时查看连接状态、延迟与网络类型。
-2. 切换模式：遇到流式输出卡顿或弱网波动，可在客户端内切换线路模式或节点后重连。
-3. 客户端内排查：连接异常时，按「本设备 → 路由器 → 节点」顺序查看延迟与丢包（基于本地 TCP 探测，结果仅保存在本机），并先切到手机热点对比定位问题路段。
+【一、XConnect 客户端核心上手】
+1. 登录与选线：打开 XConnect，在「连接器」登录本账号同步节点（或点右上角「+」本地导入 / 扫码），返回首页选定节点启动连接（首次需允许系统安全隧道授权）。
+2. 流量方式（设置 → 路由）：默认「智能路由」（国内域名与局域网直连，海外经节点）；如遇部分海外应用未走隧道，可切换「全局代理」，下次连接生效。
+3. 加密 DNS（设置 → DNS）：默认已开启 DoH 与「隧道 DNS 走代理」；如调整设置，断开重连隧道即可生效。
 
-【常用排障与扩展向导（点击直达）】
-- 客户端下载（全平台）：https://xconnect.svc.plus/download?product=xconnect
-- 控制台与节点状态：https://xconnect.svc.plus/panel
+【二、连接异常？App 内 3 步自检】
+1. 网络自诊断（设置 → 诊断 → 开始诊断）：实时查看延迟、丢包与「本设备 → 路由器 → 节点」分段结果（基于本地 TCP 探测，仅保存在本机），自动识别其他 VPN / 游戏加速器冲突。
+2. 冲突检测与一键修复（设置 → 修复）：自动扫描 VPN / DNS 冲突，支持一键「清理 DNS 缓存」与重置隧道。
+3. 同步与额度检查：若节点不可用，先看首页顶部「铃铛」额度/到期提醒，或在「连接器」点「立即同步」；需排查出口环境可用「设置 → 系统设置 → 应用隐私检查」。
+
+【三、常用入口与扩展向导（链接直达）】
+- 全平台客户端下载：https://xconnect.svc.plus/download?product=xconnect
+- 控制台与节点 / 订阅管理：https://xconnect.svc.plus/panel
 - Windows DNS 清理与修复（解决运营商缓存导致海外域名无法解析）：https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/dns-cache-cleanup-and-fix-windows.md
 - CN 环境海外软件安装与全平台 DNS 向导总览（Win / Mac / Linux / 龙芯 / iOS / Android）：https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/README.md
 - 单台 VPS 443 端口一键自建脚本（Fluxgate-443）：https://github.com/ai-workspace-xstream/Xray-examples/tree/main/Fluxgate-443
@@ -393,22 +398,27 @@ The XWorkmate team`,
 XConnect 团队`,
 			ActionLabel: "打开控制台与节点",
 			ActionURL:   "https://xconnect.svc.plus/panel",
-			SubjectEn:   "Getting started: XConnect app guide and troubleshooting",
+			SubjectEn:   "Getting started: XConnect app essentials & 3-step self-check",
 			BodyEn: `Hi {{name}},
 
-When you rely on ChatGPT, Gemini or Claude for development and research, a stable connection matters most. Start directly in the XConnect app:
+When you rely on ChatGPT, Gemini or Claude for development and research, a reliable connection matters most. Use XConnect's built-in tools to get started and troubleshoot in 2 minutes:
 
-[Using the XConnect app]
-1. Sign in and connect: open the XConnect app, sign in with this account, pick an available node and connect. Live connection status, latency and network type are shown on the home screen.
-2. Switch modes or nodes: if streaming stalls or your network fluctuates, switch the route mode or node in the app and reconnect.
-3. In-app troubleshooting: check latency and packet loss step by step (this device -> router -> node; local TCP probes only, results stay on your device), and test on a phone hotspot to isolate local network issues.
+[1. XConnect App Essentials]
+1. Sign in & connect: open XConnect, sign in under Connector to sync your nodes (or tap "+" to import a local link / QR code), select a node on Home and start the secure tunnel (approve the OS tunnel prompt on first run).
+2. Traffic routing (Settings -> Routing): defaults to Smart Routing (local network & CN domains direct, global traffic via tunnel). Switch to Global Proxy if an app bypasses the tunnel (applies on next connection).
+3. Encrypted DNS (Settings -> DNS): DoH and Tunnel DNS via Proxy are enabled by default; reconnect the tunnel after any change.
 
-[Guides & links]
+[2. Connection Issues? 3-Step In-App Self-Check]
+1. Network Diagnostics (Settings -> Diagnostics -> Start): view live latency, packet loss and segment breakdown (this device -> router -> node; local TCP probes only, stored on device), and detect conflicts with other VPNs or game boosters.
+2. Conflict Check & One-Tap Repair (Settings -> Repair): scan for VPN/DNS conflicts, flush DNS cache or reset the tunnel.
+3. Sync & Quota Check: check the top bell icon for quota/expiry alerts or tap Sync Now in Connector; use Settings -> System -> App Privacy Check to inspect exit IP and system settings.
+
+[3. Quick Links & Extended Guides]
 - Download XConnect (all platforms): https://xconnect.svc.plus/download?product=xconnect
-- Console & node status: https://xconnect.svc.plus/panel
+- Console, nodes & subscription: https://xconnect.svc.plus/panel
 - Windows DNS cache cleanup & fix: https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/dns-cache-cleanup-and-fix-windows.md
 - CN overseas app install & all-platform DNS guides (Win / Mac / Linux / LoongArch / iOS / Android): https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/README.md
-- Self-hosting script on a single VPS over port 443 (Fluxgate-443): https://github.com/ai-workspace-xstream/Xray-examples/tree/main/Fluxgate-443
+- Single-VPS port 443 self-hosting script (Fluxgate-443): https://github.com/ai-workspace-xstream/Xray-examples/tree/main/Fluxgate-443
 
 Need help?
 - Slack community: {{slack_url}}
