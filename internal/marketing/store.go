@@ -315,10 +315,10 @@ func (s *Store) ListEmailDeliveries(ctx context.Context, campaignID string) ([]E
 func DefaultOnboardingSteps(now time.Time) []EmailOnboardingStep {
 	return []EmailOnboardingStep{
 		{
-			ID:          "hello",
-			Version:     1,
-			Enabled:     true,
-			Subject:     "欢迎加入 XConnect，你的账户已就绪",
+			ID:      "hello",
+			Version: 1,
+			Enabled: true,
+			Subject: "欢迎加入 XConnect，你的账户已就绪",
 			Body: `你好 {{name}}，
 
 欢迎加入 XWorkmate · XConnect！你的账户已经就绪，三步即可开始：
@@ -337,9 +337,9 @@ func DefaultOnboardingSteps(now time.Time) []EmailOnboardingStep {
 - 支持邮箱：support@xworktech.com
 
 XWorkmate 团队`,
-			ActionLabel:   "打开控制台",
-			ActionURL:     "https://xconnect.svc.plus/panel",
-			SubjectEn:     "Welcome to XConnect — your account is ready",
+			ActionLabel: "打开控制台",
+			ActionURL:   "https://xconnect.svc.plus/panel",
+			SubjectEn:   "Welcome to XConnect — your account is ready",
 			BodyEn: `Hi {{name}},
 
 Welcome to XWorkmate · XConnect! Your account is ready. Get started in three steps:
@@ -366,62 +366,56 @@ The XWorkmate team`,
 			UpdatedAt:           now,
 		},
 		{
-			ID:          "first_steps",
-			Version:     1,
-			Enabled:     true,
-			Subject:     "上手指南：一条命令自建 443 隧道 + 连接排查",
-			Body: `你好 {{name}}，
+			ID:      "first_steps",
+			Version: 1,
+			Enabled: true,
+			Subject: "上手与排查：XConnect 客户端使用与常见连接排查",
+			Body: `{{name}}，你好：
 
-一、自建优先：单台 VPS、只开 TCP 443
-准备：全新 Debian / Ubuntu VPS（amd64 / arm64），域名 A/AAAA 记录指向该 VPS，防火墙放行 TCP 22 / 80 / 443。
-执行：
-curl -fsSL https://raw.githubusercontent.com/ai-workspace-xstream/Xray-examples/main/Fluxgate-443/install.sh | bash -s -- --operation standalone --node 你的域名
+用 ChatGPT、Gemini、Claude 做开发和调研，稳定连接最关键。直接打开 XConnect 客户端即可快速上手：
 
-自动就绪三种模式：
-- 通用（VLESS + XHTTP + TLS）：兼容性最好
-- 低延迟（VLESS + REALITY + Vision）：首包快，适合 AI 流式输出
-- 加密（VLESS Encryption + XHTTP + TLS）：抗量子密钥交换，安全强度最高
-终端会打印二维码，用 XConnect 或常用客户端扫码即可导入；再次运行同一命令可复显二维码，不会覆盖原密钥。
+【XConnect 客户端使用】
+1. 登录与选线：打开 XConnect 客户端登录本账号，选择可用节点并开启连接，首页可实时查看连接状态、延迟与网络类型。
+2. 切换模式：遇到流式输出卡顿或弱网波动，可在客户端内切换线路模式或节点后重连。
+3. 客户端内排查：连接异常时，按「本设备 → 路由器 → 节点」顺序查看延迟与丢包（基于本地 TCP 探测，结果仅保存在本机），并先切到手机热点对比定位问题路段。
 
-二、不想自建？直接在 XConnect 客户端登录账户，选择可用入口一键连接。
+【常用排障与扩展向导（点击直达）】
+- 客户端下载（全平台）：https://xconnect.svc.plus/download?product=xconnect
+- 控制台与节点状态：https://xconnect.svc.plus/panel
+- Windows DNS 清理与修复（解决运营商缓存导致海外域名无法解析）：https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/dns-cache-cleanup-and-fix-windows.md
+- CN 环境海外软件安装与全平台 DNS 向导总览（Win / Mac / Linux / 龙芯 / iOS / Android）：https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/README.md
+- 单台 VPS 443 端口一键自建脚本（Fluxgate-443）：https://github.com/ai-workspace-xstream/Xray-examples/tree/main/Fluxgate-443
 
-三、连接排查（按顺序检查）
-1. 看连接状态：延迟、丢包与网络类型（Wi-Fi / 蜂窝）。
-2. 分段定位：本设备 → 路由器 / 运营商 → 节点，先换网络（如切到手机热点）判断问题在哪一段。
-3. 本地探测：确认能访问节点域名的 TCP 443；自建用户检查防火墙和证书续期（TCP 80）。
-4. 切换模式：在通用与低延迟之间切换后重试。
+需要帮助：
+- Slack 支持社区：{{slack_url}}
+- 支持邮箱：support@xworktech.com
 
-仍未解决？
-- Slack 社区：{{slack_url}}
-- 支持邮箱：support@xworktech.com（请附上设备、网络类型和出现时间）`,
-			ActionLabel:   "查看连接与节点",
-			ActionURL:     "https://xconnect.svc.plus/panel",
-			SubjectEn:     "Getting started: self-host a 443 tunnel in one command + troubleshooting",
+XConnect 团队`,
+			ActionLabel: "打开控制台与节点",
+			ActionURL:   "https://xconnect.svc.plus/panel",
+			SubjectEn:   "Getting started: XConnect app guide and troubleshooting",
 			BodyEn: `Hi {{name}},
 
-1) Self-host first: one VPS, only TCP 443
-Prerequisites: a fresh Debian / Ubuntu VPS (amd64 / arm64), a domain whose A/AAAA record points to it, and TCP 22 / 80 / 443 open.
-Run:
-curl -fsSL https://raw.githubusercontent.com/ai-workspace-xstream/Xray-examples/main/Fluxgate-443/install.sh | bash -s -- --operation standalone --node your.domain
+When you rely on ChatGPT, Gemini or Claude for development and research, a stable connection matters most. Start directly in the XConnect app:
 
-Three modes are ready automatically:
-- General (VLESS + XHTTP + TLS): widest compatibility
-- Low-latency (VLESS + REALITY + Vision): fast first byte, great for AI streaming
-- Encrypted (VLESS Encryption + XHTTP + TLS): post-quantum key exchange, strongest security
-The terminal prints QR codes — scan them with XConnect or your usual client. Re-running the same command shows the QR codes again without replacing your keys.
+[Using the XConnect app]
+1. Sign in and connect: open the XConnect app, sign in with this account, pick an available node and connect. Live connection status, latency and network type are shown on the home screen.
+2. Switch modes or nodes: if streaming stalls or your network fluctuates, switch the route mode or node in the app and reconnect.
+3. In-app troubleshooting: check latency and packet loss step by step (this device -> router -> node; local TCP probes only, results stay on your device), and test on a phone hotspot to isolate local network issues.
 
-2) Don't want to self-host? Sign in to the XConnect app, pick an available entry and connect.
+[Guides & links]
+- Download XConnect (all platforms): https://xconnect.svc.plus/download?product=xconnect
+- Console & node status: https://xconnect.svc.plus/panel
+- Windows DNS cache cleanup & fix: https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/dns-cache-cleanup-and-fix-windows.md
+- CN overseas app install & all-platform DNS guides (Win / Mac / Linux / LoongArch / iOS / Android): https://github.com/ai-workspace-services/knowledge/blob/main/docs/reference/xconnect-guides/README.md
+- Self-hosting script on a single VPS over port 443 (Fluxgate-443): https://github.com/ai-workspace-xstream/Xray-examples/tree/main/Fluxgate-443
 
-3) Troubleshooting (in order)
-1. Check status: latency, packet loss and network type (Wi-Fi / cellular).
-2. Narrow it down: this device → router / ISP → node. Try another network (e.g. a phone hotspot) to find the failing segment.
-3. Local probe: confirm TCP 443 to the node domain is reachable; self-hosters should check the firewall and certificate renewal (TCP 80).
-4. Switch modes: retry after switching between General and Low-latency.
-
-Still stuck?
+Need help?
 - Slack community: {{slack_url}}
-- Support: support@xworktech.com (include your device, network type and when it happened)`,
-			ActionLabelEn:       "View connection & nodes",
+- Support email: support@xworktech.com
+
+The XConnect team`,
+			ActionLabelEn:       "Open console & nodes",
 			DelayHours:          24,
 			MaxAgeHours:         72,
 			SkipPaidSubscribers: true,
@@ -429,10 +423,10 @@ Still stuck?
 			UpdatedAt:           now,
 		},
 		{
-			ID:          "discover_more",
-			Version:     1,
-			Enabled:     true,
-			Subject:     "新用户首周专享：Plus 年付 8 折 + 好友推荐奖励",
+			ID:      "discover_more",
+			Version: 1,
+			Enabled: true,
+			Subject: "新用户首周专享：Plus 年付 8 折 + 好友推荐奖励",
 			Body: `你好 {{name}}，
 
 感谢这几天对 XConnect 的体验。注册首周内，你可以享受：
@@ -450,9 +444,9 @@ https://xconnect.svc.plus/panel/subscription
 连接遇到问题？先切换网络或线路模式重试，仍未解决请联系我们：
 - Slack 社区：{{slack_url}}
 - 支持邮箱：support@xworktech.com`,
-			ActionLabel:   "查看 Plus 年付优惠",
-			ActionURL:     "https://xconnect.svc.plus/panel/subscription",
-			SubjectEn:     "First-week offer: 20% off Plus annual + referral rewards",
+			ActionLabel: "查看 Plus 年付优惠",
+			ActionURL:   "https://xconnect.svc.plus/panel/subscription",
+			SubjectEn:   "First-week offer: 20% off Plus annual + referral rewards",
 			BodyEn: `Hi {{name}},
 
 Thanks for trying XConnect. During your first week you can enjoy:
